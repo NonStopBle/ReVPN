@@ -1336,6 +1336,7 @@ struct Peer {
     uint64_t    t_reach   = 0;  // last REACH from peer: it hears us directly
     sockaddr_in reach_addr{};   // address of the peer that our packets reach
     uint64_t    t_rsent   = 0;  // last REACH we sent about this peer
+    sockaddr_in adv{};          // address the server last announced
     int         nat_delta = 0;  // peer's reported symmetric-NAT port
                                  // increment (0 = none/unknown) — see
                                  // p2p_detect_nat_delta()
@@ -1598,9 +1599,20 @@ struct Client {
 
         p.vpn_ip         = r->vpn_ip;
         p.node_id        = r->node_id;
-        p.addr.sin_family= AF_INET;
-        p.addr.sin_port  = r->udp_port; // already BE
-        memcpy(&p.addr.sin_addr, r->public_ip, 4);
+        sockaddr_in adv{};
+        adv.sin_family   = AF_INET;
+        adv.sin_port     = r->udp_port; // already BE
+        memcpy(&adv.sin_addr, r->public_ip, 4);
+        bool changed = is_new || adv.sin_addr.s_addr != p.adv.sin_addr.s_addr
+                                || adv.sin_port != p.adv.sin_port;
+        p.adv = adv;
+        // The server announces the address IT sees. Behind a symmetric /
+        // multi-IP NAT the peer's mapping toward US differs, and the one
+        // its packets actually arrive from is the one that works. Keep that
+        // learned address while the link is alive; take the server's only
+        // for a new peer or when the announcement itself changed.
+        bool live = p.direct() || (p.t_heard && now_ms() - p.t_heard < 5000);
+        if (is_new || (changed && !live)) p.addr = adv;
         p.nat_delta      = r->nat_delta; // see tick_p2p()'s wide-prediction probes
         vpn_to_node[r->vpn_ip] = r->node_id;
 
@@ -1626,7 +1638,7 @@ struct Client {
             p.gave_up  = false;
             printf("[P2P] Punching → vpn=%s  pub=%s\n",
                    ip4str(r->vpn_ip).c_str(), addrstr(p.addr).c_str());
-        } else if (p.st == P2PSt::FALLBACK && !p.gave_up) {
+        } else if (changed && p.st == P2PSt::FALLBACK && !p.gave_up) {
             // Updated address while in fallback — restart punch
             p.st       = P2PSt::PUNCHING;
             p.t_pstart = now_ms();
