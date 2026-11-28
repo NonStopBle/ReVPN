@@ -232,6 +232,9 @@ enum Msg : uint8_t {
     MSG_PUNCH     = 0x03,
     MSG_PUNCH_ACK = 0x04,
     MSG_KEEPALIVE = 0x05,
+    MSG_REACH     = 0x06, // "I hear you at <addr>" — sent via the server so a
+                          // peer behind a filtering/symmetric NAT learns that
+                          // its direct packets DO arrive (one-way direct)
     MSG_DATA      = 0x20,
     MSG_DATA_ENC  = 0x21,
 };
@@ -256,6 +259,20 @@ static_assert(sizeof(RegPkt) == 50);
 struct __attribute__((packed)) PunchPkt {
     uint8_t  type;
     uint32_t node_id;
+    // Extension (older engines send/read only the 5 bytes above): the
+    // address this punch was SENT TO. With port prediction the sender tries
+    // many ports; the receiver reports back which one got through.
+    uint8_t  to_ip[4];
+    uint16_t to_port;   // big-endian
+};
+static constexpr size_t PUNCH_V1 = 5;
+
+struct __attribute__((packed)) ReachPkt {
+    uint8_t  type;      // MSG_REACH
+    uint32_t node_id;   // sender (the side that hears)
+    uint32_t target;    // node that is being heard
+    uint8_t  to_ip[4];  // where target's packets reach the sender
+    uint16_t to_port;   // big-endian
 };
 
 struct __attribute__((packed)) KaPkt {
@@ -829,7 +846,7 @@ struct Server {
     // ── PUNCH / PUNCH_ACK forwarding ──────────────────────────────────────────
     void on_punch(const uint8_t* buf, size_t len,
                   const sockaddr_in& from, int fd) {
-        if (len < sizeof(PunchPkt)) return;
+        if (len < PUNCH_V1) return;
 
         // FIX1+FIX2: O(1) lookup, collect addrs under lock, send outside
         std::vector<sockaddr_in> dsts;
@@ -861,7 +878,8 @@ struct Server {
         switch ((Msg)buf[0]) {
         case MSG_REGISTER:                  on_register(buf,len,from,fd); break;
         case MSG_DATA: case MSG_DATA_ENC:   on_data(buf,len,from,fd);     break;
-        case MSG_PUNCH: case MSG_PUNCH_ACK: on_punch(buf,len,from,fd);    break;
+        case MSG_PUNCH: case MSG_PUNCH_ACK:
+        case MSG_REACH:                     on_punch(buf,len,from,fd);    break;
         case MSG_KEEPALIVE:                 on_keepalive(buf,len);         break;
         default: break;
         }
@@ -1312,11 +1330,22 @@ struct Peer {
     uint64_t    t_ka      = 0;  // last keepalive sent to peer
     int         punch_n   = 0;  // total punch attempts in current episode
     bool        gave_up   = false; // true: no auto-retry, wait for 'f'
+    // One-way direct (symmetric / filtering NAT on one side only):
+    uint64_t    t_heard   = 0;  // last packet received DIRECTLY from this peer
+    sockaddr_in heard_to{};     // our address its packets were sent to
+    uint64_t    t_reach   = 0;  // last REACH from peer: it hears us directly
+    sockaddr_in reach_addr{};   // address of the peer that our packets reach
+    uint64_t    t_rsent   = 0;  // last REACH we sent about this peer
     int         nat_delta = 0;  // peer's reported symmetric-NAT port
                                  // increment (0 = none/unknown) — see
                                  // p2p_detect_nat_delta()
 
     bool direct() const { return st == P2PSt::DIRECT; }
+    // We may send straight to the peer even though the link is not
+    // two-way: it told us (via the server) that our packets arrive.
+    bool tx_direct(uint64_t now) const {
+        return direct() || (t_reach && now - t_reach < 3000);
+    }
 };
 
 struct Client {
@@ -1327,6 +1356,15 @@ struct Client {
     CommMode    comm;
     bool        enc_on;
     sockaddr_in srv{};
+    // Server port rotation for networks that block unusual UDP ports: when
+    // the server is silent, move to the next port (same socket, same packets).
+    // Default list = {--server port, 443}; on the server, redirect UDP 443 to
+    // the real port in the kernel (iptables REDIRECT) — replies then leave
+    // from 443 and match srv, so nothing else changes. P2P is unaffected.
+    std::vector<uint16_t> srv_ports;
+    size_t      srv_pi    = 0;  // index of the port in use
+    uint64_t    t_port    = 0;  // when the current port was selected
+    bool        port_ok   = false; // server has answered on the current port
     int         nat_delta = 0; // our own measured symmetric-NAT port step,
                                 // sent in every REGISTER (0 = none/unknown
                                 // or RELAY mode, where it's never measured —
@@ -1369,6 +1407,19 @@ struct Client {
     static constexpr uint64_t T_SRVDEAD  = 15000; // server silence → DEAD warning
     static constexpr uint64_t T_STATUS   =  2000; // status line interval
     static constexpr uint64_t T_NETCHK   =  5000; // IP change poll interval
+    static constexpr uint64_t T_PORT_NEW = 10000; // never answered on this port → next
+    static constexpr uint64_t T_PORT_OLD = 60000; // answered before, now silent → next
+
+    void next_srv_port(uint64_t now, const char* why) {
+        if (srv_ports.size() < 2) return;
+        uint16_t old = ntohs(srv.sin_port);
+        srv_pi = (srv_pi + 1) % srv_ports.size();
+        srv.sin_port = htons(srv_ports[srv_pi]);
+        t_port = now; port_ok = false;
+        t_reg = 0; t_srv_rx = 0;            // re-register at once on the new port
+        printf("[Client] Server silent on UDP %u (%s) -> trying UDP %u\n",
+               old, why, srv_ports[srv_pi]);
+    }
 
     // ── TUN setup ─────────────────────────────────────────────────────────────
     void setup_tun(const char* vpn_ip, int prefix, int mtu) {
@@ -1464,8 +1515,12 @@ struct Client {
             auto it = vpn_to_node.find(dst_vpn);
             if (it != vpn_to_node.end()) {
                 auto pit = peers.find(it->second);
-                if (pit != peers.end() && pit->second.direct())
-                    dst = pit->second.addr;
+                if (pit != peers.end()) {
+                    if (pit->second.direct())
+                        dst = pit->second.addr;
+                    else if (pit->second.tx_direct(now_ms()))
+                        dst = pit->second.reach_addr;
+                }
             }
         }
 
@@ -1583,6 +1638,52 @@ struct Client {
         // If DIRECT or PUNCHING already: leave state, address already updated
     }
 
+    void send_punch(PunchPkt& pk, const sockaddr_in& to) {
+        memcpy(pk.to_ip, &to.sin_addr.s_addr, 4);
+        pk.to_port = to.sin_port;
+        usend(udp_fd, &pk, sizeof(pk), to);
+    }
+
+    // A packet arrived straight from peer `nid` (not via the server).
+    void heard_direct(uint32_t nid, const sockaddr_in& from,
+                      const uint8_t* to_ip, uint16_t to_port) {
+        auto it = peers.find(nid);
+        if (it == peers.end()) return;
+        Peer& p = it->second;
+        if (!p.t_heard || now_ms() - p.t_heard > 5000)
+            printf("[P2P] Hearing vpn=%s directly from %s\n",
+                   ip4str(p.vpn_ip).c_str(), addrstr(from).c_str());
+        p.t_heard = now_ms();
+        if (to_ip) {
+            p.heard_to.sin_family = AF_INET;
+            memcpy(&p.heard_to.sin_addr.s_addr, to_ip, 4);
+            p.heard_to.sin_port = to_port;
+        }
+        // Symmetric NAT / multi-IP NAT: the real mapping is where it came
+        // from, even if the IP differs from what the server told us.
+        if (p.addr.sin_addr.s_addr != from.sin_addr.s_addr ||
+            p.addr.sin_port != from.sin_port) {
+            if (!p.direct()) p.addr = from;
+        }
+    }
+
+    void on_reach(const ReachPkt* r) {
+        if (r->target != my_node) return;
+        auto it = peers.find(r->node_id);
+        if (it == peers.end()) return;
+        Peer& p = it->second;
+        bool was = p.t_reach && now_ms() - p.t_reach < 3000;
+        p.t_reach = now_ms();
+        p.reach_addr.sin_family = AF_INET;
+        memcpy(&p.reach_addr.sin_addr.s_addr, r->to_ip, 4);
+        p.reach_addr.sin_port = r->to_port;
+        if (!p.reach_addr.sin_addr.s_addr) p.reach_addr = p.addr;
+        if (!was && !p.direct())
+            printf("[P2P] One-way direct → vpn=%s via %s (peer hears us;"
+                   " its replies come via relay)\n",
+                   ip4str(p.vpn_ip).c_str(), addrstr(p.reach_addr).c_str());
+    }
+
     void on_punch(const sockaddr_in& from) {
         // ── Reply with ACK ────────────────────────────────────────────────────
         // IMPORTANT: use the actual NAT source address (from),
@@ -1666,7 +1767,14 @@ struct Client {
 
         bool from_srv = (from.sin_addr.s_addr == srv.sin_addr.s_addr &&
                          from.sin_port         == srv.sin_port);
-        if (from_srv) t_srv_rx = now_ms();
+        if (from_srv) {
+            t_srv_rx = now_ms();
+            if (!port_ok) {
+                port_ok = true;
+                if (srv_ports.size() > 1)
+                    printf("[Client] Server reachable on UDP %u\n", ntohs(srv.sin_port));
+            }
+        }
 
         switch ((Msg)buf[0]) {
         case MSG_PEER_INFO:
@@ -1675,17 +1783,32 @@ struct Client {
 
         case MSG_PUNCH:
             // Could be from server (relayed) or directly from peer
+            if (!from_srv && len >= PUNCH_V1) {
+                const auto* pk = (const PunchPkt*)buf;
+                bool ext = len >= sizeof(PunchPkt);
+                heard_direct(pk->node_id, from, ext ? pk->to_ip : nullptr,
+                             ext ? pk->to_port : 0);
+            }
             on_punch(from);
             break;
 
+        case MSG_REACH:
+            if (len >= sizeof(ReachPkt)) on_reach((const ReachPkt*)buf);
+            break;
+
         case MSG_PUNCH_ACK:
-            if (len >= sizeof(PunchPkt))
-                on_punch_ack(from, ((const PunchPkt*)buf)->node_id);
+            if (len >= PUNCH_V1) {
+                uint32_t sn = ((const PunchPkt*)buf)->node_id;
+                if (!from_srv) heard_direct(sn, from, nullptr, 0);
+                on_punch_ack(from, sn);
+            }
             break;
 
         case MSG_KEEPALIVE:
             // FIX2: server ACKs REGISTER with MSG_KEEPALIVE → keep t_srv_rx alive
             if (from_srv) t_srv_rx = now_ms();
+            else if (len >= sizeof(KaPkt) && ((const KaPkt*)buf)->node_id)
+                heard_direct(((const KaPkt*)buf)->node_id, from, nullptr, 0);
             // FIX4: also update peer p2p recv time (full IP:port match, CGNAT safe)
             { uint64_t fk = ((uint64_t)from.sin_addr.s_addr<<32)|(uint64_t)from.sin_port;
               for (auto& [nid, p] : peers) {
@@ -1720,17 +1843,37 @@ struct Client {
 
         for (auto& [nid, p] : peers) {
 
+            // ── One-way direct (Relink concept) ───────────────────────────────
+            // We hear the peer directly but the link isn't two-way: tell it
+            // through the server, so it sends to us directly while our
+            // replies keep using the relay.
+            if (!p.direct() && p.t_heard && now - p.t_heard < 3000 &&
+                now - p.t_rsent >= T_PUNCH) {
+                ReachPkt r{}; r.type = MSG_REACH; r.node_id = my_node;
+                r.target = nid;
+                memcpy(r.to_ip, &p.heard_to.sin_addr.s_addr, 4);
+                r.to_port = p.heard_to.sin_port;
+                usend(udp_fd, &r, sizeof(r), srv);
+                p.t_rsent = now;
+            }
+            // Sending one-way: keep our NAT mapping and its "heard" fresh.
+            if (!p.direct() && p.tx_direct(now) && now - p.t_ka >= T_KA) {
+                KaPkt ka{}; ka.type = MSG_KEEPALIVE; ka.node_id = my_node;
+                usend(udp_fd, &ka, sizeof(ka), p.reach_addr);
+                p.t_ka = now;
+            }
+
             // ── PUNCHING ──────────────────────────────────────────────────────
             if (p.st == P2PSt::PUNCHING) {
                 uint64_t since_last = now - p.t_punch;
                 if (since_last >= T_PUNCH) {
                     // Send PUNCH to peer's known address
                     PunchPkt pk{}; pk.type = MSG_PUNCH; pk.node_id = my_node;
-                    usend(udp_fd, &pk, sizeof(pk), p.addr);
+                    send_punch(pk, p.addr);
 
                     // Same-LAN candidate (hairpin-NAT fallback) — exact
                     // port, no prediction needed, it's not NAT'd.
-                    if (p.has_lan) usend(udp_fd, &pk, sizeof(pk), p.lan_addr);
+                    if (p.has_lan) send_punch(pk, p.lan_addr);
 
                     // Symmetric NAT port prediction: try ±8 from known port
                     // Sequential NATs allocate ports +1 each connection.
@@ -1740,7 +1883,7 @@ struct Client {
                         if (port < 1 || port > 65535) continue;
                         sockaddr_in adj = p.addr;
                         adj.sin_port = htons((uint16_t)port);
-                        usend(udp_fd, &pk, sizeof(pk), adj);
+                        send_punch(pk, adj);
                     }
 
                     // Wide prediction using the PEER's own measured NAT
@@ -1760,7 +1903,7 @@ struct Client {
                                 if (port < 1 || port > 65535) continue;
                                 sockaddr_in adj = p.addr;
                                 adj.sin_port = htons((uint16_t)port);
-                                usend(udp_fd, &pk, sizeof(pk), adj);
+                                send_punch(pk, adj);
                             }
                         }
                     }
@@ -1823,6 +1966,13 @@ struct Client {
 
         // P2P per-peer state machine
         tick_p2p();
+
+        // Firewall fallback: rotate server port when it stays silent
+        if (!t_port) t_port = now;
+        if (!port_ok && now - t_port > T_PORT_NEW)
+            next_srv_port(now, "no reply");
+        else if (port_ok && t_srv_rx && now - t_srv_rx > T_PORT_OLD)
+            next_srv_port(now, "went silent");
 
         // Warn if server never responded
         static uint64_t t_warn = 0;
@@ -2576,6 +2726,8 @@ static void usage(const char* p) {
     printf("  --xdp-copy         Force XDP copy-mode\n");
     printf("  --server   ip:port  Server address (client)\n");
     printf("  --comm     relay|p2p Client comm mode       (default relay)\n");
+    printf("  --server-ports a,b  Server UDP ports to rotate through when the\n");
+    printf("                      server is silent (default: <port>,443; none = off)\n");
     printf("  --port     n        Client UDP port         (default 51820)\n");
     printf("  --subnet   n        VPN prefix length       (default 16)\n");
     printf("  --node-id  hex      32-bit node ID          (default auto)\n");
@@ -2616,6 +2768,7 @@ struct EngineConfig {
     uint16_t bind_port, server_port, client_port;
     int subnet, mtu, n_workers;
     uint32_t node_id; bool enc, xdp_force_copy;
+    std::string server_ports_s;
 };
 
 static std::string yaml_trim(const std::string& s) {
@@ -2663,6 +2816,7 @@ static void load_yaml_config(const std::string& path, EngineConfig& c) {
         else if (key == "node_id")    { if (!val.empty()) c.node_id = (uint32_t)strtoul(val.c_str(), 0, 16); }
         else if (key == "mtu")        { if (!val.empty()) c.mtu = std::stoi(val); }
         else if (key == "encrypt")    { c.enc = (val != "false"); }
+        else if (key == "server_ports") { c.server_ports_s = val; }
         else if (key == "relay_only") { c.comm_s = (val == "true") ? "relay" : "p2p"; }
         else if (key == "id")         { c.p2p_id = val; }
         // unknown keys (including stress-test-only ones) are ignored
@@ -2685,6 +2839,7 @@ int main(int argc, char* argv[]) {
     uint32_t node_id=0; bool enc=true, xdp_force_copy=false;
     std::string p2p_id;
     std::vector<std::string> peer_tokens;
+    std::string server_ports_s; // --server-ports 9000,443 (client mode; "none" = no fallback)
     std::string session_file; // --session <file> — decentralized mode only, see run_decentralized()
 
     // A config file's values become the new defaults before the real flag
@@ -2702,13 +2857,14 @@ int main(int argc, char* argv[]) {
     if (!cfg_path.empty()) {
         EngineConfig c{mode, vpn_ip, server_ip, comm_s, xdp_ifname, p2p_id,
                        bind_port, server_port, client_port,
-                       subnet, mtu, n_workers, node_id, enc, xdp_force_copy};
+                       subnet, mtu, n_workers, node_id, enc, xdp_force_copy, server_ports_s};
         load_yaml_config(cfg_path, c);
         vpn_ip=c.vpn_ip; server_ip=c.server_ip; comm_s=c.comm_s; xdp_ifname=c.xdp_ifname;
         p2p_id=c.p2p_id;
         bind_port=c.bind_port; server_port=c.server_port; client_port=c.client_port;
         subnet=c.subnet; mtu=c.mtu; n_workers=c.n_workers; node_id=c.node_id;
         enc=c.enc; xdp_force_copy=c.xdp_force_copy;
+        server_ports_s=c.server_ports_s;
     }
 
     for (int i=1; i<argc; i++) {
@@ -2725,6 +2881,7 @@ int main(int argc, char* argv[]) {
             if(c==std::string::npos){fprintf(stderr,"--server needs ip:port\n");return 1;}
             server_ip=r.substr(0,c); server_port=(uint16_t)std::stoi(r.substr(c+1));
         }
+        else if (a=="--server-ports" &&i+1<argc) server_ports_s=argv[++i];
         else if (a=="--comm"    &&i+1<argc) comm_s=argv[++i];
         else if (a=="--port"    &&i+1<argc) client_port=(uint16_t)atoi(argv[++i]);
         else if (a=="--subnet"  &&i+1<argc) subnet=atoi(argv[++i]);
@@ -2832,6 +2989,27 @@ int main(int argc, char* argv[]) {
             cli.srv.sin_family      = AF_INET;
             cli.srv.sin_port        = htons(server_port);
             cli.srv.sin_addr.s_addr = inet_addr(server_ip.c_str());
+            cli.srv_ports.push_back(server_port);
+            if (server_ports_s.empty()) {
+                if (server_port != 443) cli.srv_ports.push_back(443);
+            } else if (server_ports_s != "none") {
+                cli.srv_ports.clear();
+                size_t b = 0;
+                while (b <= server_ports_s.size()) {
+                    size_t e = server_ports_s.find(',', b);
+                    if (e == std::string::npos) e = server_ports_s.size();
+                    int pv = atoi(server_ports_s.substr(b, e-b).c_str());
+                    if (pv > 0 && pv < 65536) cli.srv_ports.push_back((uint16_t)pv);
+                    b = e + 1;
+                }
+                if (cli.srv_ports.empty()) cli.srv_ports.push_back(server_port);
+                cli.srv.sin_port = htons(cli.srv_ports[0]);
+            }
+            if (cli.srv_ports.size() > 1) {
+                printf("  Fallback: server ports");
+                for (auto pv : cli.srv_ports) printf(" %u", pv);
+                printf(" (rotate when silent)\n");
+            }
             if (cli.srv.sin_addr.s_addr == INADDR_NONE)
                 throw std::runtime_error("Invalid server IP: " + server_ip);
 

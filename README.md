@@ -245,6 +245,36 @@ once you know the config you want to run for real. Run
   through the server (useful behind very strict firewalls)
 - `./ReVPN.sh --help` — every flag, with defaults
 
+### Strict firewalls and symmetric NAT (engine, client mode)
+
+- **Server port fallback.** If the server doesn't answer on its port for
+  10 s (or goes silent for 60 s after answering), the client moves to the
+  next port. It uses the same socket and packets, and P2P is unaffected.
+  The default order is `<--server port>`, then **UDP 443**, because QUIC
+  keeps 443 open on most networks. Override the order with
+  `--server-ports 9000,443`, or turn it off with `--server-ports none`.
+  In a `--config` file the same key is `server_ports:`. On the server,
+  redirect 443 to the real port in the kernel so replies leave from 443:
+
+  ```sh
+  sudo iptables -t nat -A PREROUTING -p udp --dport 443 -j REDIRECT --to-ports 9000
+  ```
+
+- **One-way direct (`--comm p2p`).** A symmetric or filtering NAT often
+  lets packets through in only one direction. When a peer hears us
+  directly but we can't hear it, it tells us through the server
+  (`MSG_REACH`). Then our traffic to that peer goes direct, and only its
+  replies use the relay, instead of everything falling back to the relay.
+  Punch packets now carry the address they were sent to, so the receiver
+  can report which predicted port got through. Older engines ignore the
+  extra bytes and the new message.
+
+  Log lines: `[P2P] Hearing vpn=… directly`,
+  `[P2P] One-way direct → vpn=… via ip:port`.
+
+Networks that drop **all** UDP, including 443, still can't connect. That
+needs a TCP or TLS transport, which isn't implemented yet.
+
 ---
 
 ## Step 6 — Windows
