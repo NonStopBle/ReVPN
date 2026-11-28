@@ -161,10 +161,33 @@
 #include "xdp_sock.hpp"
 #endif
 
+// ── Footprint tuning ─────────────────────────────────────────────────────────
+// REVPN_LOWMEM picks small defaults for constrained targets (e.g. a 4G LTE
+// modem with ~400 MB RAM). Each knob can also be overridden individually from
+// the compiler command line. The default (no REVPN_LOWMEM) keeps the original
+// high-throughput values, so x86 server builds are unchanged.
+#ifdef REVPN_LOWMEM
+  #ifndef REVPN_BATCH
+    #define REVPN_BATCH 8            // was 64 — recvmmsg/sendmmsg batch
+  #endif
+  #ifndef REVPN_SOCKBUF
+    #define REVPN_SOCKBUF (1 << 20)  // 1 MB — was 64 MB per socket, each way
+  #endif
+#else
+  #ifndef REVPN_BATCH
+    #define REVPN_BATCH 64
+  #endif
+  #ifndef REVPN_SOCKBUF
+    #define REVPN_SOCKBUF (64 * 1024 * 1024)
+  #endif
+#endif
+
 // recvmmsg / sendmmsg batch size (Linux fast path only — see recv_batch())
-static constexpr int BATCH = 64;
+static constexpr int BATCH = REVPN_BATCH;
 // max VPN payload
 static constexpr size_t MAX_PKT = 65536;
+// RX_SLOT (per-slot size of the batched receive array) is defined just after
+// MAX_TUN_PKT below, since under REVPN_LOWMEM it is sized from it.
 
 #ifdef _WIN32
 // ── stdin command thread (Windows has no poll()-on-stdin like POSIX) ──────
@@ -266,6 +289,17 @@ static constexpr size_t DHSZ = sizeof(DataHdr); // 11
 // actual path — not just this VPN — already supports the larger frame.
 static constexpr size_t MAX_TUN_PKT = 9216;
 
+// Per-slot size for the batched receive array (recv_batch()). Real ReVPN
+// datagrams never exceed one TUN frame plus the data header and nonce, so under
+// REVPN_LOWMEM the batch slots are sized to that (~9 KB) instead of the 64 KB
+// theoretical UDP maximum. This shrinks the per-worker recv array from
+// BATCH*64KB to BATCH*~9KB. Default build keeps the full 64 KB slot.
+#ifdef REVPN_LOWMEM
+static constexpr size_t RX_SLOT = MAX_TUN_PKT + 11 /*DHSZ*/ + 8 /*nonce*/;
+#else
+static constexpr size_t RX_SLOT = MAX_PKT;
+#endif
+
 // ── Crypto placeholder (XOR — replace with AES-256-GCM via OpenSSL) ───────────
 static const uint8_t XK[32] = {
     0x4d,0x65,0x73,0x68,0x56,0x50,0x4e,0x4b,
@@ -321,11 +355,12 @@ static int open_udp(uint16_t port, bool nonblock = true) {
     setsockopt(fd, SOL_SOCKET, SO_REUSEPORT,  &one, sizeof(one));
 #endif
 
-    // Large buffers — each worker thread has its own socket so multiply
-    // effective buffer by N workers automatically
-    // FIX4: 64MB both — critical for 1GB file transfers without stall
-    int rb = 64 * 1024 * 1024; // 64 MB recv
-    int sb = 64 * 1024 * 1024; // 64 MB send
+    // Socket buffers. The upstream default is 64 MB each way (helps bulk
+    // transfers on big hosts). On a small-RAM target that is far too much —
+    // REVPN_SOCKBUF drops it to 1 MB under REVPN_LOWMEM. (The kernel clamps
+    // this to net.core.{r,w}mem_max regardless.)
+    int rb = REVPN_SOCKBUF; // recv buffer
+    int sb = REVPN_SOCKBUF; // send buffer
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char*)&rb, sizeof(rb));
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char*)&sb, sizeof(sb));
 
@@ -345,8 +380,13 @@ static int open_udp(uint16_t port, bool nonblock = true) {
 #ifdef __linux__
 static int open_linux_tun(const char* vpn_ip, int prefix, int mtu,
                            const char* name, std::string& out_ifname) {
+    // Standard Linux path is /dev/net/tun. Some stripped embedded/Android
+    // userspaces (e.g. the HiMI 4G-modem build) expose the same TUN clone
+    // device at /dev/tun instead and ship no mknod/ln to create the former.
+    // Fall back to /dev/tun so no runtime node creation is needed.
     int fd = open("/dev/net/tun", O_RDWR|O_CLOEXEC|O_NONBLOCK);
-    if (fd < 0) throw std::runtime_error("open /dev/net/tun (need root)");
+    if (fd < 0) fd = open("/dev/tun", O_RDWR|O_CLOEXEC|O_NONBLOCK);
+    if (fd < 0) throw std::runtime_error("open /dev/net/tun or /dev/tun (need root)");
     ifreq ifr{}; ifr.ifr_flags = IFF_TUN|IFF_NO_PI;
     strncpy(ifr.ifr_name, name, IFNAMSIZ-1);
     if (ioctl(fd, TUNSETIFF, &ifr) < 0)
@@ -833,7 +873,7 @@ struct Server {
     void worker_loop(int fd, int cpu_hint) {
         pin_thread(cpu_hint);
 
-        static thread_local uint8_t    bufs[BATCH][MAX_PKT];
+        static thread_local uint8_t    bufs[BATCH][RX_SLOT];
         static thread_local sockaddr_in addrs[BATCH];
 #ifdef __linux__
         static thread_local iovec   iovs[BATCH];
@@ -841,7 +881,7 @@ struct Server {
         memset(msgs, 0, sizeof(msgs));
         for (int i = 0; i < BATCH; i++) {
             iovs[i].iov_base            = bufs[i];
-            iovs[i].iov_len             = MAX_PKT;
+            iovs[i].iov_len             = RX_SLOT;
             msgs[i].msg_hdr.msg_iov     = &iovs[i];
             msgs[i].msg_hdr.msg_iovlen  = 1;
             msgs[i].msg_hdr.msg_name    = &addrs[i];
@@ -886,10 +926,10 @@ struct Server {
             for (int i = 0; i < BATCH; i++) {
                 socklen_t alen = sizeof(addrs[0]);
 #ifdef _WIN32
-                int n = recvfrom(fd, (char*)bufs[0], (int)MAX_PKT, 0,
+                int n = recvfrom(fd, (char*)bufs[0], (int)RX_SLOT, 0,
                                   (sockaddr*)&addrs[0], &alen);
 #else
-                ssize_t n = recvfrom(fd, bufs[0], MAX_PKT, MSG_DONTWAIT,
+                ssize_t n = recvfrom(fd, bufs[0], RX_SLOT, MSG_DONTWAIT,
                                       (sockaddr*)&addrs[0], &alen);
 #endif
                 if (n <= 0) break;
@@ -1993,14 +2033,14 @@ struct Client {
         epoll_ctl(ep_fd, EPOLL_CTL_ADD, STDIN_FILENO, &ev);
 
         // Pre-alloc batch recv buffers
-        static uint8_t    ubuf[BATCH][MAX_PKT];
+        static uint8_t    ubuf[BATCH][RX_SLOT];
         static iovec      uiov[BATCH];
         static sockaddr_in uaddr[BATCH];
         static mmsghdr    umsgs[BATCH];
         memset(umsgs, 0, sizeof(umsgs));
         for (int i = 0; i < BATCH; i++) {
             uiov[i].iov_base  = ubuf[i];
-            uiov[i].iov_len   = MAX_PKT;
+            uiov[i].iov_len   = RX_SLOT;
             umsgs[i].msg_hdr.msg_iov     = &uiov[i];
             umsgs[i].msg_hdr.msg_iovlen  = 1;
             umsgs[i].msg_hdr.msg_name    = &uaddr[i];
