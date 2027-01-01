@@ -2,19 +2,22 @@
 # Builds the ReVPN engine binary into build/ReVPN-engine (server, client,
 # and decentralized/token-based modes are all one binary — see --mode).
 #
-#   ./build.sh              standard build (recvmmsg, XOR placeholder crypto)
+# Needs: cmake, g++ and libsodium-dev (encryption is not optional).
+#
+#   ./build.sh              standard build
 #   ./build.sh --xdp        + AF_XDP zero-copy (needs libbpf-dev, clang)
-#   ./build.sh --sodium     + real libsodium crypto (needs libsodium-dev)
-#   ./build.sh --xdp --sodium --native   all of the above + -march=native
+#   ./build.sh --static     one self-contained binary, to copy to other machines
+#   ./build.sh --native     + -march=native
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-CMAKE_FLAGS=()
+CMAKE_FLAGS=(-DMESHVPN_XDP=OFF -DMESHVPN_STATIC=OFF -DMESHVPN_NATIVE=OFF)
 XDP_BUILD=false
 for a in "$@"; do
     case "$a" in
         --xdp)    CMAKE_FLAGS+=(-DMESHVPN_XDP=ON); XDP_BUILD=true ;;
-        --sodium) CMAKE_FLAGS+=(-DMESHVPN_SODIUM=ON) ;;
+        --static) CMAKE_FLAGS+=(-DMESHVPN_STATIC=ON) ;;
+        --sodium) ;; # accepted for old scripts: always on now
         --native) CMAKE_FLAGS+=(-DMESHVPN_NATIVE=ON) ;;
         *) echo "build.sh: unknown flag $a" >&2; exit 1 ;;
     esac

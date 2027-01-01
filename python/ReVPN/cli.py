@@ -134,7 +134,15 @@ def _to_bool(v: str) -> bool:
 # ============================================================================
 # Launchers
 # ============================================================================
+def warn_insecure():
+    print("ReVPN-py: WARNING - this Python port still speaks protocol v1, which has NO real\n"
+          "          encryption or authentication, and can't talk to ReVPN 2.x. Use the C++\n"
+          "          engine (ReVPN.sh / ReVPN.bat) for anything but isolated experiments.",
+          file=sys.stderr)
+
+
 def launch_server(cfg: dict):
+    warn_insecure()
     save_preset(cfg)
     if cfg["xdp_iface"]:
         print("ReVPN: --xdp-iface is ignored by ReVPN-py (AF_XDP is Linux/C++-only); "
@@ -144,6 +152,7 @@ def launch_server(cfg: dict):
 
 
 def launch_client(cfg: dict):
+    warn_insecure()
     if not cfg["vpn_ip"]:
         print("ReVPN: --client requires --vpn-ip <ip>", file=sys.stderr)
         sys.exit(1)

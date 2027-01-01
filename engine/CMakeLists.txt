@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(meshvpn VERSION 1.0.0 LANGUAGES C CXX)
+project(meshvpn VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD   11)
 set(CMAKE_CXX_STANDARD 17)
@@ -27,8 +27,8 @@ set(CMAKE_CXX_FLAGS_MINSIZEREL     "-Os -DNDEBUG")
 option(MESHVPN_XDP
     "AF_XDP zero-copy path (kernel >= 5.1 + XDP NIC + libbpf)" OFF)
 
-option(MESHVPN_SODIUM
-    "Real crypto: libsodium ChaCha20-Poly1305 instead of XOR placeholder" OFF)
+option(MESHVPN_STATIC
+    "Fully static binary - runs on other Linux machines without libsodium" OFF)
 
 # ── Compiler tuning ───────────────────────────────────────────────────────────
 option(MESHVPN_NATIVE
@@ -49,7 +49,7 @@ message(STATUS "║       MeshVPN Build Configuration       ║")
 message(STATUS "╚══════════════════════════════════════════╝")
 message(STATUS "  CMAKE_BUILD_TYPE : ${CMAKE_BUILD_TYPE}")
 message(STATUS "  MESHVPN_XDP      : ${MESHVPN_XDP}")
-message(STATUS "  MESHVPN_SODIUM   : ${MESHVPN_SODIUM}")
+message(STATUS "  MESHVPN_STATIC   : ${MESHVPN_STATIC}")
 message(STATUS "  MESHVPN_NATIVE   : ${MESHVPN_NATIVE}")
 message(STATUS "  MESHVPN_LTO      : ${MESHVPN_LTO}")
 message(STATUS "  MESHVPN_ASAN     : ${MESHVPN_ASAN}")
@@ -81,17 +81,23 @@ function(meshvpn_common tgt)
     target_link_libraries(${tgt} PRIVATE pthread)
 endfunction()
 
+# libsodium is not optional: there is no build without real encryption.
 function(meshvpn_sodium tgt)
-    if(MESHVPN_SODIUM)
-        find_package(PkgConfig REQUIRED)
-        pkg_check_modules(SODIUM REQUIRED libsodium)
-        target_compile_definitions(${tgt} PRIVATE WITH_SODIUM)
-        target_include_directories(${tgt} PRIVATE ${SODIUM_INCLUDE_DIRS})
-        target_link_libraries(${tgt}      PRIVATE ${SODIUM_LIBRARIES})
-        message(STATUS "[${tgt}] crypto: libsodium ChaCha20-Poly1305")
+    find_path(SODIUM_INCLUDE sodium.h)
+    if(MESHVPN_STATIC)
+        find_library(SODIUM_STATIC_LIB NAMES libsodium.a)
+        set(SODIUM_LIB ${SODIUM_STATIC_LIB})
+        target_link_options(${tgt} PRIVATE -static)
     else()
-        message(STATUS "[${tgt}] crypto: XOR placeholder  (use -DMESHVPN_SODIUM=ON for real crypto)")
+        find_library(SODIUM_SHARED_LIB NAMES sodium)
+        set(SODIUM_LIB ${SODIUM_SHARED_LIB})
     endif()
+    if(NOT SODIUM_INCLUDE OR NOT SODIUM_LIB)
+        message(FATAL_ERROR "libsodium not found. Install it with: sudo apt install libsodium-dev")
+    endif()
+    target_include_directories(${tgt} PRIVATE ${SODIUM_INCLUDE})
+    target_link_libraries(${tgt} PRIVATE ${SODIUM_LIB})
+    message(STATUS "[${tgt}] crypto: ${SODIUM_LIB}")
 endfunction()
 
 function(meshvpn_xdp tgt)
@@ -157,7 +163,7 @@ endfunction()
 # =============================================================================
 # TARGET: meshvpn
 # Single binary — contains everything:
-#   --mode server  →  pure bridge/router, no TUN
+#   --mode server  →  bridge/relay
 #   --mode client  →  VPN client with TUN, relay or P2P comm
 # =============================================================================
 add_executable(ReVPN-engine meshvpn.cpp)

@@ -30,7 +30,7 @@ REM ============================================================================
 setlocal enabledelayedexpansion
 REM Bump alongside REVPN_VERSION in engine/meshvpn.cpp so this wrapper
 REM and the engine binary it calls always report the same version.
-set "REVPN_VERSION=1.0.2"
+set "REVPN_VERSION=2.0.0"
 set "SELF_DIR=%~dp0"
 set "ENGINE=%SELF_DIR%build-windows\ReVPN-engine.exe"
 
@@ -42,6 +42,7 @@ if not exist "%ENGINE%" (
 )
 
 if /i "%~1"=="--help" goto SKIP_FIREWALL
+if /i "%~1"=="--show-key" goto SKIP_FIREWALL
 if /i "%~1"=="-h"     goto SKIP_FIREWALL
 call :ENSURE_FIREWALL %*
 if "%FW_RELAUNCHED%"=="1" exit /b 0
@@ -53,8 +54,11 @@ set "WORKERS=4"
 set "VPN_IP="
 set "CONNECT="
 set "SUBNET=16"
-set "MTU=1380"
-set "ENCRYPT=true"
+set "MTU=1340"
+set "SERVER_KEY="
+set "KEY_FILE=%SELF_DIR%config\identity.key"
+set "AUTH_FILE=%SELF_DIR%config\authorized_keys"
+if not exist "%SELF_DIR%config" mkdir "%SELF_DIR%config"
 set "RELAY_ONLY=false"
 set "MODE="
 set "DC_ID="
@@ -76,7 +80,16 @@ if /i "%~1"=="--connect"    (set "CONNECT=%~2"  & shift & shift & goto PARSE)
 if /i "%~1"=="--vpn-ip"     (set "VPN_IP=%~2"   & shift & shift & goto PARSE)
 if /i "%~1"=="--subnet"     (set "SUBNET=%~2"   & shift & shift & goto PARSE)
 if /i "%~1"=="--mtu"        (set "MTU=%~2"      & shift & shift & goto PARSE)
-if /i "%~1"=="--encrypt"    (set "ENCRYPT=%~2"  & shift & shift & goto PARSE)
+if /i "%~1"=="--server-key" (set "SERVER_KEY=%~2" & shift & shift & goto PARSE)
+if /i "%~1"=="--show-key"   goto SHOWKEY
+if /i "%~1"=="--encrypt"    (
+    if /i "%~2"=="false" (
+        echo ReVPN: encryption can't be turned off any more
+        call :PAUSE_ON_ERROR 1
+        exit /b 1
+    )
+    shift & shift & goto PARSE
+)
 if /i "%~1"=="--relay-only" (set "RELAY_ONLY=true" & shift & goto PARSE)
 if /i "%~1"=="--id"         (set "DC_ID=%~2"    & shift & shift & goto PARSE)
 if /i "%~1"=="--peer-token" (set "PEER_TOKENS=!PEER_TOKENS! --peer-token %~2" & shift & shift & goto PARSE)
@@ -139,7 +152,7 @@ if /i "%ASPEER%"=="y" (
     set /p "SUBNET_IN=VPN network prefix length [!SUBNET!]: "
     if not "!SUBNET_IN!"=="" set "SUBNET=!SUBNET_IN!"
     set "MTU_IN="
-    set /p "MTU_IN=TUN MTU, 576-9216 - 1380 is safe over the internet, 1500 for same-LAN, up to 9000 for jumbo frames if every hop supports them [!MTU!]: "
+    set /p "MTU_IN=TUN MTU, 576-9216 - 1340 is safe over the internet, 1500 for same-LAN, up to 9000 for jumbo frames if every hop supports them [!MTU!]: "
     if not "!MTU_IN!"=="" set "MTU=!MTU_IN!"
 ) else (
     set "VPN_IP="
@@ -167,10 +180,11 @@ set "SUBNET_IN="
 set /p "SUBNET_IN=VPN network prefix length [%SUBNET%]: "
 if not "%SUBNET_IN%"=="" set "SUBNET=%SUBNET_IN%"
 set "MTU_IN="
-set /p "MTU_IN=TUN MTU, 576-9216 - 1380 is safe over the internet, 1500 for same-LAN, up to 9000 for jumbo frames if every hop supports them [%MTU%]: "
+set /p "MTU_IN=TUN MTU, 576-9216 - 1340 is safe over the internet, 1500 for same-LAN, up to 9000 for jumbo frames if every hop supports them [%MTU%]: "
 if not "%MTU_IN%"=="" set "MTU=%MTU_IN%"
-set /p "ENC=Encrypt tunnel traffic? (Y/n): "
-if /i "%ENC%"=="n" (set "ENCRYPT=false") else (set "ENCRYPT=true")
+set "SKEY_IN="
+set /p "SKEY_IN=The server's public key [%SERVER_KEY%]: "
+if defined SKEY_IN set "SERVER_KEY=!SKEY_IN!"
 set /p "PUNCH=Try direct UDP hole punching first, auto relay fallback? (Y/n): "
 if /i "%PUNCH%"=="n" (set "RELAY_ONLY=true") else (set "RELAY_ONLY=false")
 if /i "%PORT_SET%"=="false" set "PORT=51820"
@@ -188,7 +202,6 @@ echo Join as Client:
 echo   Server  : %CONNECT%
 echo   VPN IP  : %VPN_IP%/%SUBNET%
 echo   MTU     : %MTU%
-echo   Encrypt : %ENCRYPT%
 if /i "%PORT_SET%"=="true" (echo   Local port : %PORT%) else (echo   Local port : ^(engine default, 51820^))
 if "%RELAY_ONLY%"=="true" (echo   Mode    : relay-only) else (echo   Mode    : p2p + auto relay fallback)
 set /p "CONFIRM=Proceed? (Y/n): "
@@ -210,10 +223,8 @@ set "SUBNET_IN="
 set /p "SUBNET_IN=VPN network prefix length [%SUBNET%]: "
 if not "%SUBNET_IN%"=="" set "SUBNET=%SUBNET_IN%"
 set "MTU_IN="
-set /p "MTU_IN=TUN MTU, 576-9216 - 1380 is safe over the internet, 1500 for same-LAN, up to 9000 for jumbo frames if every hop supports them [%MTU%]: "
+set /p "MTU_IN=TUN MTU, 576-9216 - 1340 is safe over the internet, 1500 for same-LAN, up to 9000 for jumbo frames if every hop supports them [%MTU%]: "
 if not "%MTU_IN%"=="" set "MTU=%MTU_IN%"
-set /p "ENC=Encrypt tunnel traffic? (Y/n): "
-if /i "%ENC%"=="n" (set "ENCRYPT=false") else (set "ENCRYPT=true")
 if /i "%PORT_SET%"=="false" set "PORT=51001"
 set /p "PORTMODE=Local UDP port - automatic (engine default 51001) or manual? (A/m): "
 if /i "%PORTMODE%"=="m" (
@@ -225,7 +236,7 @@ if /i "%PORTMODE%"=="m" (
     set "PORT_SET=false"
 )
 set "DC_SESSION="
-set /p "SESS=Save a session file so a crash/restart reconnects without re-pasting tokens? Opt-in - tokens are bearer secrets. (y/N): "
+set /p "SESS=Save a session file so a crash/restart reconnects without re-pasting tokens? (y/N): "
 if /i "%SESS%"=="y" (
     set "SESS_IN="
     set /p "SESS_IN=Session file path [%SELF_DIR%config\session-%DC_ID%.token]: "
@@ -236,7 +247,6 @@ echo Connect directly to a peer - no server:
 echo   Your name : %DC_ID%
 echo   VPN IP    : %VPN_IP%/%SUBNET%
 echo   MTU       : %MTU%
-echo   Encrypt   : %ENCRYPT%
 if /i "%PORT_SET%"=="true" (echo   Local port : %PORT%) else (echo   Local port : ^(engine default, 51001^))
 if not "%DC_SESSION%"=="" (echo   Session : %DC_SESSION%) else (echo   Session : off ^(always re-paste tokens^))
 echo.
@@ -250,6 +260,10 @@ goto RUNDECENTRALIZED
 REM ============================================================================
 REM Launchers
 REM ============================================================================
+:SHOWKEY
+"%ENGINE%" --mode pubkey --key-file "%KEY_FILE%"
+exit /b %ERRORLEVEL%
+
 :RUNSERVER
 set "SELFPEER="
 if not "%VPN_IP%"=="" set "SELFPEER=--vpn-ip %VPN_IP% --subnet %SUBNET% --mtu %MTU%"
@@ -258,7 +272,7 @@ if "%VPN_IP%"=="" (
 ) else (
     echo ReVPN: starting server on 0.0.0.0:%PORT% ^(%WORKERS% workers^), joining mesh as %VPN_IP%/%SUBNET%
 )
-"%ENGINE%" --mode server --bind 0.0.0.0:%PORT% --workers %WORKERS% %SELFPEER%
+"%ENGINE%" --mode server --bind 0.0.0.0:%PORT% --workers %WORKERS% --key-file "%KEY_FILE%" --authorized "%AUTH_FILE%" %SELFPEER%
 set "RC=%ERRORLEVEL%"
 call :PAUSE_ON_ERROR %RC%
 exit /b %RC%
@@ -274,15 +288,22 @@ if not defined CONNECT (
     call :PAUSE_ON_ERROR 1
     exit /b 1
 )
+if not defined SERVER_KEY (
+    echo ReVPN: --client requires --server-key ^<the server's public key^>
+    echo        This device's own key, to be added on the server, is:
+    "%ENGINE%" --mode pubkey --key-file "%KEY_FILE%"
+    call :PAUSE_ON_ERROR 1
+    exit /b 1
+)
+REM cmd.exe treats "=" as a separator and eats the one every key ends with
+if not "!SERVER_KEY:~-1!"=="=" set "SERVER_KEY=!SERVER_KEY!="
 set "COMM=p2p"
 if /i "%RELAY_ONLY%"=="true" set "COMM=relay"
-set "ENCFLAG="
-if /i "%ENCRYPT%"=="false" set "ENCFLAG=--no-encrypt"
 set "PORTFLAG="
 if /i "%PORT_SET%"=="true" set "PORTFLAG=--port %PORT%"
-echo ReVPN: joining %CONNECT% as %VPN_IP%/%SUBNET%  (mode=%COMM%, encrypt=%ENCRYPT%)
+echo ReVPN: joining %CONNECT% as %VPN_IP%/%SUBNET%  (mode=%COMM%)
 if /i "%COMM%"=="p2p" echo ReVPN: will try direct UDP hole punching, auto-relay on failure
-"%ENGINE%" --mode client --vpn-ip %VPN_IP% --server %CONNECT% --comm %COMM% --subnet %SUBNET% --mtu %MTU% %ENCFLAG% %PORTFLAG%
+"%ENGINE%" --mode client --key-file "%KEY_FILE%" --server-key "!SERVER_KEY!" --vpn-ip %VPN_IP% --server %CONNECT% --comm %COMM% --subnet %SUBNET% --mtu %MTU% %PORTFLAG%
 set "RC=%ERRORLEVEL%"
 call :PAUSE_ON_ERROR %RC%
 exit /b %RC%
@@ -298,8 +319,6 @@ if not defined VPN_IP (
     call :PAUSE_ON_ERROR 1
     exit /b 1
 )
-set "ENCFLAG="
-if /i "%ENCRYPT%"=="false" set "ENCFLAG=--no-encrypt"
 set "PORTFLAG="
 if /i "%PORT_SET%"=="true" set "PORTFLAG=--port %PORT%"
 set "SESSFLAG="
@@ -308,7 +327,7 @@ if not "%DC_SESSION%"=="" (
     echo ReVPN: reconnect-on-restart enabled - session file: %DC_SESSION%
 )
 echo ReVPN: decentralized mode - no server, direct token exchange with your peer(s)
-"%ENGINE%" --mode decentralized --id %DC_ID% --vpn-ip %VPN_IP% --subnet %SUBNET% --mtu %MTU%!PEER_TOKENS! %ENCFLAG% %PORTFLAG% %SESSFLAG%
+"%ENGINE%" --mode decentralized --key-file "%KEY_FILE%" --id %DC_ID% --vpn-ip %VPN_IP% --subnet %SUBNET% --mtu %MTU%!PEER_TOKENS! %PORTFLAG% %SESSFLAG%
 set "RC=%ERRORLEVEL%"
 call :PAUSE_ON_ERROR %RC%
 exit /b %RC%
@@ -340,7 +359,12 @@ echo   ReVPN.bat                              Launch the interactive menu
 echo   ReVPN.bat --server  [options]          Start this machine as the relay/rendezvous server
 echo   ReVPN.bat --client  [options]          Join a ReVPN server as a client
 echo   ReVPN.bat --decentralized [options]    Join a peer directly, no server - just a token
+echo   ReVPN.bat --show-key                   Print this machine's public key
 echo   ReVPN.bat --help, -h                   Show this help
+echo.
+echo   Every device has its own key. A server only admits devices listed in its
+echo   config\authorized_keys, one per line: ^<public key^> ^<vpn ip^> [name]
+echo   Never share config\identity.key. Traffic is always encrypted.
 echo.
 echo SERVER OPTIONS:
 echo   --port ^<n^>          UDP port to listen on         (default: 9000)
@@ -348,28 +372,28 @@ echo   --workers ^<n^>       Server worker threads          (default: 4)
 echo   --vpn-ip ^<ip^>       Also join the mesh as a peer, reachable
 echo                       at this VPN IP (default: pure bridge, no TUN)
 echo   --subnet ^<n^>        VPN network prefix length, with --vpn-ip (default: 16)
-echo   --mtu ^<n^>           TUN MTU, with --vpn-ip, 576-9216        (default: 1380)
+echo   --mtu ^<n^>           TUN MTU, with --vpn-ip, 576-9216        (default: 1340)
 echo.
 echo CLIENT OPTIONS:
 echo   --connect ^<ip:port^>  Address of the ReVPN server to join    (required)
+echo   --server-key ^<key^>   The server's public key                 (required)
 echo   --vpn-ip ^<ip^>        This node's VPN IP, e.g. 10.13.0.2      (required)
 echo   --subnet ^<n^>         VPN network prefix length              (default: 16)
-echo   --mtu ^<n^>            TUN MTU, 576-9216 - 1380 is safe over the
+echo   --mtu ^<n^>            TUN MTU, 576-9216 - 1340 is safe over the
 echo                         internet, 1500 for same-LAN, up to 9000 for
 echo                         jumbo frames IF every hop on the real path
-echo                         supports them                    (default: 1380)
+echo                         supports them                    (default: 1340)
 echo   --port ^<n^>           Local UDP port this client binds/punches
 echo                         from - pick your own for a stable
 echo                         firewall/port-forward rule across restarts
 echo                         (default: 51820)
-echo   --encrypt ^<true^|false^>  Encrypt tunnel traffic             (default: true)
 echo   --relay-only          Never attempt direct UDP hole punching
 echo.
 echo DECENTRALIZED OPTIONS:
 echo   --id ^<name^>          Your display name in the token          (required)
 echo   --vpn-ip ^<ip^>        This node's VPN IP, e.g. 10.13.0.2       (required)
 echo   --subnet ^<n^>         VPN network prefix length               (default: 16)
-echo   --mtu ^<n^>            TUN MTU, 576-9216                       (default: 1380)
+echo   --mtu ^<n^>            TUN MTU, 576-9216                       (default: 1340)
 echo   --port ^<n^>           Local UDP port used for STUN + punching -
 echo                        pick your own for a stable firewall/
 echo                        port-forward rule across restarts
@@ -378,11 +402,7 @@ echo   --peer-token ^<tok^>   A peer's token - repeat this flag once per
 echo                        peer for a mesh of 3+. Skips the paste prompt.
 echo   --session ^<file^>     Auto-reconnect on restart: saves this run's
 echo                        peer tokens to ^<file^> so a crash/restart
-echo                        doesn't need them re-pasted. Opt-in and
-echo                        sensitive - tokens are bearer secrets, so
-echo                        unlike every other setting here they are
-echo                        NEVER written unless you pass this.
-echo   --encrypt ^<true^|false^>  Encrypt tunnel traffic              (default: true)
+echo                        doesn't need them re-pasted.
 echo.
 echo   No rendezvous/relay server anywhere - each side asks a public STUN
 echo   server for its own address, packs it into a short token, and everyone

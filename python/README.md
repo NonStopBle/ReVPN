@@ -1,5 +1,11 @@
 # ReVPN-py
 
+> **Not secure, and not compatible with ReVPN 2.x.** This port still speaks
+> protocol v1, whose "encryption" is a fixed XOR and which authenticates
+> nobody. It has not been updated to the v2 protocol (`../engine/secure.hpp`).
+> Use it only for isolated experiments; use the C++ engine for real networks.
+> Statements below about interoperating with the C++ engine apply to 1.x.
+
 A pure-Python port of `../` (ReVPN/) — same CLI, same TUI concept, same wire
 protocol — so it interoperates directly with `ReVPN-cpp` (the C++ engine
 in `../engine`) and runs anywhere Python 3 does, **including
