@@ -6,44 +6,35 @@
 // ============================================================================
 // Version printed in the startup banner and --help — bump this on every
 // change so a test log can be matched back to the exact build it ran.
-#define REVPN_VERSION "1.0.2"
+#define REVPN_VERSION "2.0.0"
 // ============================================================================
-// Build (standard — recvmmsg):
-//   g++ -std=c++17 -O3 -pthread meshvpn.cpp -o meshvpn
-// Build (AF_XDP zero-copy — kernel >= 5.1 + XDP NIC):
-//   clang -O2 -g -target bpf -I/usr/include -c xdp_kern.c -o /tmp/xdp_kern.o
-//   g++ -std=c++17 -O3 -pthread -DWITH_XDP meshvpn.cpp xdp_sock.cpp -lbpf -o meshvpn
+// Build: ./build.sh   (needs libsodium-dev; see engine/CMakeLists.txt)
+//   g++ -std=c++17 -O3 -pthread meshvpn.cpp -lsodium -o ReVPN-engine
 //
-// SERVER (pure bridge/router — NO TUN, NO VPN IP):
-//   sudo ./meshvpn --mode server --bind 0.0.0.0:9000 [--workers 4]
+// SERVER (bridge/router — no TUN unless --vpn-ip is given):
+//   ReVPN-engine --mode server --bind 0.0.0.0:9000 --authorized authorized_keys
 //
 // CLIENT:
-//   sudo ./meshvpn --mode client --vpn-ip 10.13.0.2 \
-//                  --server 1.2.3.4:9000 --comm relay
-//   sudo ./meshvpn --mode client --vpn-ip 10.13.0.3 \
-//                  --server 1.2.3.4:9000 --comm p2p
+//   ReVPN-engine --mode client --vpn-ip 10.13.0.2 --server 1.2.3.4:9000
+//                --server-key <server public key> --comm p2p
 //
-// Optimizations + bug fixes vs previous version:
-//   - FIX1: last_seen is std::atomic — safe concurrent write by N workers
-//   - FIX2: by_addr reverse map → O(1) punch sender lookup (was O(N))
-//   - FIX3: on_punch_ack matches by full IP:port (CGNAT safe, was IP-only)
-//   - FIX4: keepalive/data t_p2prx update by full IP:port (was IP-only)
-//   - FIX5: cleanup_loop now also erases by_addr entries
-//   - FIX6: on_keepalive uses shared_lock + atomic (was unique_lock)
-//   - OPT:  Symmetric NAT port prediction widened from ±2 to ±8 probes
-//   - OPT:  Server N worker threads + SO_REUSEPORT (true parallel recv)
-//   - OPT:  recvmmsg(64) batch → 64× fewer syscalls per worker
-//   - OPT:  epoll(ET) drain loop on client
-//   - OPT:  CPU pinning + SCHED_FIFO on workers
+// Security model (details in secure.hpp and the README's Security section):
+//   - Every node has a Curve25519 key. The server admits only keys listed in
+//     authorized_keys, each tied to one VPN IP.
+//   - Nothing received from the network has any effect before it has been
+//     authenticated, and there is no unencrypted mode.
+//   - Client ↔ client traffic is encrypted end to end; the server relays it
+//     without being able to read it. Clients do rely on the server to tell
+//     them each other's public keys.
 //
-// Punch state machine (verified working):
-//   RELAY ──peer_info──► PUNCHING ──10s──► FALLBACK
-//                            ↓ ack                ↓ 30s bg retry
-//                         DIRECT ──3s drop──► FALLBACK
+// Punch state machine:
+//   PUNCHING ──10s──► FALLBACK (relay)
+//       ↓ ack             ↓ 30s bg retry
+//   DIRECT ──3s drop──► FALLBACK
 //   In FALLBACK with gave_up=true: no auto-retry.  'f' to force.
-//   In FALLBACK with gave_up=false: auto-retry every 30s.
 // ============================================================================
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -54,12 +45,12 @@
 #include <cstring>
 #include <fstream>
 #include <map>
-#ifndef _WIN32
-#include <sys/stat.h> // chmod() — session-file permissions, see run_decentralized()
-#endif
+#include <memory>
+#include <sys/stat.h>
 #include <mutex>
 #include <queue>
 #include <shared_mutex>
+#include <sstream>
 #include <stdexcept>
 #include <iostream>
 #include <string>
@@ -67,13 +58,15 @@
 #include <unordered_map>
 #include <vector>
 
+#include "secure.hpp"
+
 // ============================================================================
 // Cross-platform socket/OS layer.
 //
 // SERVER mode (rendezvous/relay, no TUN) is fully cross-platform: it only
 // needs UDP sockets + threads, so a MinGW/Windows build of this same source
 // gets a real, working ReVPN-engine.exe server that interoperates with the
-// Linux engine and with ReVPN-py, byte-for-byte same wire protocol.
+// Linux engine, byte-for-byte same wire protocol.
 //
 // CLIENT mode needs a TUN device. Linux uses /dev/net/tun; Windows has no
 // equivalent kernel primitive, so this build loads Wintun (wintun.dll,
@@ -225,109 +218,148 @@ static std::string ip4str(uint32_t ip_net) {
     return b;
 }
 
-// ── Protocol ──────────────────────────────────────────────────────────────────
-enum Msg : uint8_t {
-    MSG_REGISTER  = 0x01,
-    MSG_PEER_INFO = 0x02,
-    MSG_PUNCH     = 0x03,
-    MSG_PUNCH_ACK = 0x04,
-    MSG_KEEPALIVE = 0x05,
-    MSG_REACH     = 0x06, // "I hear you at <addr>" — sent via the server so a
-                          // peer behind a filtering/symmetric NAT learns that
-                          // its direct packets DO arrive (one-way direct)
-    MSG_DATA      = 0x20,
-    MSG_DATA_ENC  = 0x21,
+// ── Protocol v2 ───────────────────────────────────────────────────────────────
+// Every datagram is one of the four frames in secure.hpp. There is no
+// plaintext or "no encryption" mode, and no fallback to protocol v1.
+//
+// Inside a session, the first plaintext byte says what follows:
+enum Inner : uint8_t {
+    IN_KEEP     = 0x00, // empty — confirms a new key / answers one-way traffic
+    IN_REGISTER = 0x01, // client → server: RegMsg
+    IN_WELCOME  = 0x02, // server → client: WelcomeMsg
+    IN_PEERS    = 0x03, // server → client: PeerEnt[]
+    IN_RELAY    = 0x04, // VPN IP(4) + a whole frame for/from that client. The
+                        // frame is end-to-end encrypted: the server can route
+                        // it but not read or alter it.
+    IN_DATA     = 0x05, // one IPv4 packet
 };
 
-// REGISTER / PEER_INFO — 50 bytes
-struct __attribute__((packed)) RegPkt {
-    uint8_t  type;
-    uint32_t node_id;
+// Control-box messages, client ↔ client (see secure.hpp):
+enum Ctl : uint8_t {
+    C_PUNCH     = 1, // PunchBody
+    C_PUNCH_ACK = 2, // challenge(8), echoed from the punch it answers
+    C_KA        = 3, // keeps a direct path open
+    C_REACH     = 4, // AddrBody: "your packets reach me at this address" — sent
+                     // via the server so a peer behind a filtering/symmetric
+                     // NAT learns that its direct packets DO arrive
+    C_HSREQ     = 5, // "I have no key for you, please start a handshake"
+    C_TYPES     = 6,
+};
+
+struct __attribute__((packed)) RegMsg     { int32_t nat_delta; };
+struct __attribute__((packed)) WelcomeMsg { uint32_t vpn_ip; uint32_t server_vpn; };
+struct __attribute__((packed)) PeerEnt {
+    uint8_t  pub[32];
     uint32_t vpn_ip;
-    uint16_t udp_port;      // big-endian
-    uint8_t  public_ip[4];
-    int32_t  nat_delta;     // sender's measured symmetric-NAT port step
-                             // (host byte order; 0 = none/unknown) — see
-                             // p2p_detect_nat_delta(). Carved out of what
-                             // used to be an all-zero pad, so an old peer
-                             // on an unpatched build still sends 0 here
-                             // (safe: same as "unknown").
-    uint8_t  _pad[31];
+    uint8_t  ip[4];      // public address as the server sees it
+    uint16_t port;       // big-endian
+    int32_t  nat_delta;  // measured symmetric-NAT port step (0 = unknown),
+                         // see p2p_detect_nat_delta()
+    uint8_t  online;
 };
-static_assert(sizeof(RegPkt) == 50);
-
-struct __attribute__((packed)) PunchPkt {
-    uint8_t  type;
-    uint32_t node_id;
-    // Extension (older engines send/read only the 5 bytes above): the
-    // address this punch was SENT TO. With port prediction the sender tries
-    // many ports; the receiver reports back which one got through.
-    uint8_t  to_ip[4];
-    uint16_t to_port;   // big-endian
+struct __attribute__((packed)) AddrBody  { uint8_t ip[4]; uint16_t port; };
+struct __attribute__((packed)) PunchBody {
+    uint64_t challenge;
+    // The address this punch was SENT TO. With port prediction the sender
+    // tries many ports; the receiver reports back which one got through.
+    AddrBody to;
 };
-static constexpr size_t PUNCH_V1 = 5;
-
-struct __attribute__((packed)) ReachPkt {
-    uint8_t  type;      // MSG_REACH
-    uint32_t node_id;   // sender (the side that hears)
-    uint32_t target;    // node that is being heard
-    uint8_t  to_ip[4];  // where target's packets reach the sender
-    uint16_t to_port;   // big-endian
-};
-
-struct __attribute__((packed)) KaPkt {
-    uint8_t  type;
-    uint32_t node_id;
-};
-
-// VPN data header: type(1)+src_vpn(4)+dst_vpn(4)+payload_len(2) = 11 bytes
-struct __attribute__((packed)) DataHdr {
-    uint8_t  type;
-    uint32_t src_vpn;
-    uint32_t dst_vpn;   // 0 = broadcast
-    uint16_t payload_len;
-};
-static constexpr size_t DHSZ = sizeof(DataHdr); // 11
+static constexpr size_t PEERS_PER_MSG = 24; // 24*47 bytes — fits any sane MTU
 
 // Largest IP packet (TUN payload) ReVPN will carry — must stay >= the
-// largest --mtu anyone passes, since Client::send_vpn()/inject_tun() and
-// Server::handle_packet() all size their packet buffers off this constant
-// (MAX_TUN_PKT+DHSZ+8: header + AEAD-placeholder nonce), not off whatever
-// --mtu was actually given. Raising this does NOT raise the default TUN
-// MTU (still 1380, chosen to avoid fragmentation on real internet paths
-// with sub-1500 links, e.g. PPPoE) — it just raises the ceiling on what
-// --mtu is *allowed* to be before packets silently get truncated.
+// largest --mtu anyone passes, since all packet buffers are sized off this
+// constant, not off whatever --mtu was actually given.
 //
 // 9216 covers standard jumbo frames (9000) plus headroom — the common
 // ceiling for same-LAN/same-switch/DC links with jumbo frames enabled
-// end-to-end (NICs, switches, and this VPN's own MTU all need to agree;
-// a mismatch anywhere on the path causes drops, not a slow fallback).
-// --mtu above the plain-Ethernet 1500 only helps when every hop on your
-// actual path — not just this VPN — already supports the larger frame.
+// end-to-end. --mtu above the plain-Ethernet 1500 only helps when every hop
+// on your actual path — not just this VPN — already supports the larger frame.
 static constexpr size_t MAX_TUN_PKT = 9216;
 
-// Per-slot size for the batched receive array (recv_batch()). Real ReVPN
-// datagrams never exceed one TUN frame plus the data header and nonce, so under
-// REVPN_LOWMEM the batch slots are sized to that (~9 KB) instead of the 64 KB
-// theoretical UDP maximum. This shrinks the per-worker recv array from
-// BATCH*64KB to BATCH*~9KB. Default build keeps the full 64 KB slot.
+// Bytes in front of an IP packet in a send buffer. A relayed packet is sealed
+// twice (end to end, then for the hop to the server), and both layers are
+// written in place:  [hop hdr][IN_RELAY][dst(4)][e2e hdr][IN_DATA][IP packet]
+static constexpr size_t RELAY_ROOM = sec::DATA_HDR + 1 + 4;
+static constexpr size_t PKT_ROOM   = RELAY_ROOM + sec::DATA_HDR + 1;
+static constexpr size_t MAX_FRAME  = PKT_ROOM + MAX_TUN_PKT + 2*sec::TAG;
+
+// Default --mtu: worst case (relayed) is 1340 + 64 + 28 (UDP/IP) = 1432 bytes
+// on the wire, about what v1 produced with its default of 1380.
+static constexpr int DEFAULT_MTU = 1340;
+
+// Per-slot size for the batched receive array (recv_batch()). Under
+// REVPN_LOWMEM the slots are sized to the largest real frame (~9 KB) instead
+// of the 64 KB theoretical UDP maximum.
 #ifdef REVPN_LOWMEM
-static constexpr size_t RX_SLOT = MAX_TUN_PKT + 11 /*DHSZ*/ + 8 /*nonce*/;
+static constexpr size_t RX_SLOT = MAX_FRAME;
 #else
 static constexpr size_t RX_SLOT = MAX_PKT;
 #endif
 
-// ── Crypto placeholder (XOR — replace with AES-256-GCM via OpenSSL) ───────────
-static const uint8_t XK[32] = {
-    0x4d,0x65,0x73,0x68,0x56,0x50,0x4e,0x4b,
-    0x65,0x79,0x30,0x31,0x32,0x33,0x34,0x35,
-    0x36,0x37,0x38,0x39,0x61,0x62,0x63,0x64,
-    0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c
-};
-static void xcrypt(const uint8_t* in, uint8_t* out, size_t n, uint64_t nc) {
-    const uint8_t* nb = (const uint8_t*)&nc;
-    for (size_t i = 0; i < n; i++) out[i] = in[i] ^ XK[i%32] ^ nb[i%8];
+using SessionPtr = std::shared_ptr<sec::Session>;
+
+// Only IPv4 packets whose inner addresses match the authenticated sender and
+// the receiving node are ever handed to a TUN device. Holding a valid key must
+// not let a peer spoof another one, or reach past this node's VPN address.
+static bool inner_ok(const uint8_t* pkt, size_t n, uint32_t src, uint32_t dst) {
+    if (n < 20 || n > MAX_TUN_PKT || (pkt[0] >> 4) != 4) return false;
+    return memcmp(pkt+12, &src, 4) == 0 && memcmp(pkt+16, &dst, 4) == 0;
 }
+
+// ── authorized_keys: who may join, and as which VPN IP ───────────────────────
+//   <base64 public key>  <vpn ip>  [name]
+struct AuthEntry { sec::Key pub; uint32_t vpn_ip; std::string name; };
+
+static bool load_authorized(const std::string& path, uint32_t self_vpn,
+                            std::vector<AuthEntry>& out) {
+    std::ifstream f(path);
+    if (!f) return false;
+    std::string line; int ln = 0;
+    while (std::getline(f, line)) {
+        ln++;
+        auto hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        std::istringstream is(line);
+        std::string key, ip, name;
+        if (!(is >> key)) continue;
+        is >> ip >> name;
+        AuthEntry e; in_addr a{};
+        const char* bad = nullptr;
+        if (!sec::from_b64(key, e.pub))                        bad = "not a valid public key";
+        else if (inet_pton(AF_INET, ip.c_str(), &a) != 1 || !a.s_addr) bad = "missing or invalid VPN IP";
+        else if (self_vpn && a.s_addr == self_vpn)             bad = "that VPN IP is the server's own";
+        for (auto& o : out) {
+            if (bad) break;
+            if (o.pub == e.pub)              bad = "duplicate key";
+            else if (o.vpn_ip == a.s_addr)   bad = "duplicate VPN IP";
+        }
+        if (bad) {
+            fprintf(stderr, "[Auth] %s:%d ignored: %s\n", path.c_str(), ln, bad);
+            continue;
+        }
+        e.vpn_ip = a.s_addr; e.name = name;
+        out.push_back(std::move(e));
+    }
+    return true;
+}
+
+// Per-source-IP token bucket in front of the handshake, the only unauthenticated
+// input that costs the server real CPU time.
+struct RateLimit {
+    static constexpr double RATE = 50, BURST = 100; // handshakes per second per IP
+    struct B { uint32_t ip = 0; double tok = BURST; uint64_t t = 0; };
+    std::mutex m; std::array<B, 4096> b; uint32_t salt = randombytes_random();
+    bool allow(uint32_t ip) {
+        std::lock_guard<std::mutex> lk(m);
+        B& e = b[((ip ^ salt) * 2654435761u) >> 20];
+        uint64_t now = now_ms();
+        if (e.ip != ip) { e.ip = ip; e.tok = BURST; e.t = now; }
+        e.tok = std::min(BURST, e.tok + (double)(now - e.t) * RATE / 1000.0);
+        e.t = now;
+        if (e.tok < 1) return false;
+        e.tok -= 1; return true;
+    }
+};
 
 // ── Signal ────────────────────────────────────────────────────────────────────
 static volatile bool g_quit = false;
@@ -469,47 +501,58 @@ static inline void usend(int fd, const void* d, size_t n,
 }
 
 // ============================================================================
-// SERVER — pure bridge, no TUN, multi-threaded with SO_REUSEPORT
+// SERVER — bridge/relay, multi-threaded with SO_REUSEPORT
 // ============================================================================
 struct Server {
-    struct ClientEntry {
-        sockaddr_in              pub_addr;
-        uint32_t                 vpn_ip;
-        uint32_t                 node_id;
-        int32_t                  nat_delta = 0; // last REGISTER's measured
-                                                 // NAT port step, relayed
-                                                 // to new peers via PEER_INFO
-        std::atomic<uint64_t>    last_seen{0}; // FIX1: atomic — written by N workers
+    // One entry per line of authorized_keys, connected or not.
+    struct CPeer {
+        sec::Key    pub{};
+        uint32_t    vpn_ip = 0;
+        std::string name;
+
+        std::mutex  m;                       // guards everything down to last_seen
+        sockaddr_in addr{};                  // last authenticated source address
+        sockaddr_in announced{};             // address last told to other clients
+        int32_t     nat_delta = 0;
+        bool        online = false;
+        uint64_t    last_stamp = 0;          // newest handshake stamp (anti-replay)
+        SessionPtr  cur, prev, next;         // next = not yet confirmed by the client
+        std::atomic<uint64_t> last_seen{0};
     };
+    using PeerPtr = std::shared_ptr<CPeer>;
+    struct Ref { PeerPtr peer; SessionPtr ses; };
 
     uint16_t    bind_port;
     int         n_workers;
     std::string xdp_ifname;          // e.g. "eth0" — empty = recvmmsg
     bool        xdp_force_copy = false;
 
+    sec::Identity me;
+    std::string   auth_path;
+    std::string   auth_sig;          // mtime+size of auth_path when last loaded
+
     // Optional: server also joins the mesh as a peer, reachable at its own
     // VPN IP (e.g. so clients can reach the server host itself, not just
-    // each other). Off by default — pure bridge, as before — enabled with
-    // --vpn-ip on the server CLI. Linux uses open_linux_tun(); Windows uses
-    // Wintun (same backend as client/decentralized mode).
+    // each other). Off by default — pure bridge — enabled with --vpn-ip on
+    // the server CLI. Linux uses open_linux_tun(); Windows uses Wintun (same
+    // backend as client/decentralized mode).
     uint32_t    self_vpn_ip   = 0;    // network byte order; 0 = disabled
-    uint32_t    self_node_id  = 0;
-    bool        self_encrypt  = true;
     int         tun_fd        = -1;
-    uint64_t    self_nonce    = 0;
     std::thread self_tun_thread;
 #ifdef _WIN32
     void* wintun_adapter = nullptr;
     void* wintun_session = nullptr;
 #endif
 
-    // Routing table — protected by shared_mutex (many-reader, single-writer)
+    // Routing tables — many readers, rare writers.
+    // Lock order: tbl_mtx first, then a CPeer::m. Never the other way round.
     mutable std::shared_mutex tbl_mtx;
-    std::unordered_map<uint32_t, ClientEntry> by_node; // node_id → entry
-    std::unordered_map<uint32_t, uint32_t>    by_vpn;  // vpn_ip  → node_id
+    std::unordered_map<sec::Key, PeerPtr, sec::KeyHash> by_key;
+    std::unordered_map<uint32_t, PeerPtr>               by_vpn;
+    std::unordered_map<uint32_t, Ref>                   by_idx; // session index
 
-    // by_addr: addr_key(ip,port) → node_id  — O(1) punch sender lookup (FIX2)
-    std::unordered_map<uint64_t, uint32_t> by_addr;
+    RateLimit             limiter;
+    std::atomic<uint64_t> t_reject_log{0};
 
     // Per-worker socket FDs (SO_REUSEPORT — kernel hashes packets across them)
     std::vector<int> worker_fds;
@@ -519,102 +562,228 @@ struct Server {
 
     static constexpr uint64_t CLIENT_TTL  = 30000;
 
-    // Compose a unique 64-bit key from IP:port for O(1) reverse lookup
-    static uint64_t addr_key(const sockaddr_in& a) {
-        return ((uint64_t)a.sin_addr.s_addr << 32) | (uint64_t)a.sin_port;
+    // ── Authorization ────────────────────────────────────────────────────────
+    static std::string file_sig(const std::string& p) {
+        struct stat st{};
+        if (stat(p.c_str(), &st) != 0) return "";
+        std::string s = std::to_string((long long)st.st_mtime) + "/" +
+                        std::to_string((long long)st.st_size);
+#ifdef __linux__
+        s += "/" + std::to_string((long)st.st_mtim.tv_nsec) + "/" +
+             std::to_string((unsigned long)st.st_ino);
+#endif
+        return s;
     }
 
-    // ── Routing helpers ──────────────────────────────────────────────────────
-    // FIX1: NEVER call sendto() while holding the lock.
-    // These helpers COLLECT destination addresses under the lock.
-    // Caller releases the lock THEN sends. Prevents lock starvation if
-    // the kernel send buffer is momentarily full.
+    // Re-read authorized_keys when it changes. Removing a line disconnects
+    // that device within seconds — no restart needed.
+    void reload_auth() {
+        std::string sig = file_sig(auth_path);
+        if (sig == auth_sig) return;
+        std::vector<AuthEntry> list;
+        if (sig.empty() || !load_authorized(auth_path, self_vpn_ip, list)) {
+            fprintf(stderr, "[Auth] can't read %s — keeping the current device list\n",
+                    auth_path.c_str());
+            auth_sig = sig;
+            return;
+        }
+        auth_sig = sig;
 
-    // Collect address for unicast (returns false if node not found)
-    bool collect_unicast(uint32_t node_id, sockaddr_in& out_dst) {
-        auto it = by_node.find(node_id);
-        if (it == by_node.end()) return false;
-        out_dst = it->second.pub_addr;
-        it->second.last_seen.store(now_ms(), std::memory_order_relaxed);
+        std::unique_lock<std::shared_mutex> lk(tbl_mtx);
+        std::unordered_map<sec::Key, const AuthEntry*, sec::KeyHash> want;
+        for (auto& e : list) want[e.pub] = &e;
+        for (auto it = by_key.begin(); it != by_key.end(); ) {
+            auto w = want.find(it->first);
+            if (w != want.end() && w->second->vpn_ip == it->second->vpn_ip) { ++it; continue; }
+            PeerPtr p = it->second;
+            printf("[Auth] - Removed vpn=%-16s  %s\n", ip4str(p->vpn_ip).c_str(), p->name.c_str());
+            by_vpn.erase(p->vpn_ip);
+            for (auto ix = by_idx.begin(); ix != by_idx.end(); )
+                ix = ix->second.peer == p ? by_idx.erase(ix) : std::next(ix);
+            it = by_key.erase(it);
+        }
+        for (auto& e : list) {
+            if (by_key.count(e.pub)) continue;
+            auto p = std::make_shared<CPeer>();
+            p->pub = e.pub; p->vpn_ip = e.vpn_ip; p->name = e.name;
+            by_key[e.pub] = p; by_vpn[e.vpn_ip] = p;
+        }
+        printf("[Auth] %zu authorized device(s) from %s\n", by_key.size(), auth_path.c_str());
+    }
+
+    // ── Sending ──────────────────────────────────────────────────────────────
+    // `buf` holds n plaintext bytes at DATA_HDR, with TAG bytes free after them.
+    bool send_in(CPeer& p, uint8_t* buf, size_t n, int fd) {
+        SessionPtr s; sockaddr_in to;
+        { std::lock_guard<std::mutex> lk(p.m); s = p.cur; to = p.addr; }
+        if (!s) return false;
+        size_t len = s->seal(buf, n);
+        if (!len) return false;
+        usend(fd, buf, len, to);
         return true;
     }
 
-    // Collect all addresses except skip_node for broadcast/punch relay
-    void collect_broadcast(uint32_t skip_node,
-                           std::vector<sockaddr_in>& out_dsts) {
-        out_dsts.reserve(by_node.size());
-        for (auto& [nid, c] : by_node) {
-            if (nid == skip_node) continue;
-            out_dsts.push_back(c.pub_addr);
+    // ── Handshake ────────────────────────────────────────────────────────────
+    void on_init(const uint8_t* buf, size_t len, const sockaddr_in& from, int fd) {
+        // Cheapest checks first. Anything that fails gets no reply at all, so
+        // a scanner can't even tell that a VPN is listening here.
+        if (!sec::mac1_ok(me.pub, buf, len)) return;
+        if (!limiter.allow(from.sin_addr.s_addr)) return;
+        sec::HsResp hs;
+        if (!sec::read_init(me, buf, len, hs)) return;
+
+        PeerPtr p;
+        { std::shared_lock<std::shared_mutex> lk(tbl_mtx);
+          auto it = by_key.find(hs.rs);
+          if (it != by_key.end()) p = it->second; }
+        if (!p) {
+            uint64_t now = now_ms(), last = t_reject_log.load();
+            if (now - last > 5000 && t_reject_log.compare_exchange_strong(last, now))
+                printf("[Auth] Rejected unknown device %s from %s\n"
+                       "       (to allow it, add a line to %s: <that key> <vpn ip> <name>)\n",
+                       sec::b64(hs.rs).c_str(), addrstr(from).c_str(), auth_path.c_str());
+            return;
+        }
+        { std::lock_guard<std::mutex> lk(p->m);
+          if (hs.stamp <= p->last_stamp) return;   // replayed or out of order
+          p->last_stamp = hs.stamp; }
+
+        auto ses = std::make_shared<sec::Session>();
+        uint8_t out[sec::RESP_LEN];
+        {
+            std::unique_lock<std::shared_mutex> lk(tbl_mtx);
+            auto it = by_key.find(hs.rs);
+            if (it == by_key.end() || it->second != p) return; // revoked meanwhile
+            uint32_t idx;
+            do idx = randombytes_random(); while (!idx || by_idx.count(idx));
+            if (!sec::make_resp(hs, idx, out, *ses)) return;
+            std::lock_guard<std::mutex> plk(p->m);
+            if (p->next) by_idx.erase(p->next->local_idx);
+            // Not used for sending, and p->addr not touched, until the client
+            // proves it holds the keys by sending something under them.
+            p->next = ses;
+            by_idx[idx] = Ref{p, ses};
+        }
+        usend(fd, out, sizeof(out), from);
+    }
+
+    // ── Session traffic ──────────────────────────────────────────────────────
+    void on_session(uint8_t* buf, size_t len, const sockaddr_in& from, int fd) {
+        if (len < sec::DATA_HDR + 1 + sec::TAG) return;
+        Ref r;
+        { std::shared_lock<std::shared_mutex> lk(tbl_mtx);
+          auto it = by_idx.find(sec::get32(buf+1));
+          if (it == by_idx.end()) return;
+          r = it->second; }
+        size_t n = 0; bool newest = false;
+        if (!r.ses->open(buf, len, n, newest) || !n) return;
+
+        CPeer& p = *r.peer;
+        SessionPtr dead;
+        {
+            std::lock_guard<std::mutex> lk(p.m);
+            if (r.ses == p.next) {
+                dead = p.prev; p.prev = p.cur; p.cur = p.next; p.next = nullptr;
+            }
+            // Roaming: follow the client's address, but only for the newest
+            // packet of the current key, so replays and stragglers can't.
+            if (r.ses == p.cur && newest) p.addr = from;
+        }
+        p.last_seen.store(now_ms(), std::memory_order_relaxed);
+        if (dead) {
+            std::unique_lock<std::shared_mutex> lk(tbl_mtx);
+            by_idx.erase(dead->local_idx);
+        }
+
+        uint8_t* pt = buf + sec::DATA_HDR;
+        switch ((Inner)pt[0]) {
+        case IN_REGISTER: if (n >= 1+sizeof(RegMsg)) on_register(r.peer, pt+1, fd); break;
+        case IN_RELAY:    on_relay(p, buf, n, fd); break;
+        case IN_DATA:
+            stat_rx.fetch_add(len, std::memory_order_relaxed);
+            if (self_vpn_ip && inner_ok(pt+1, n-1, p.vpn_ip, self_vpn_ip)) {
+                self_tun_write(pt+1, n-1);
+                stat_fwd.fetch_add(len, std::memory_order_relaxed);
+            }
+            break;
+        default: break;
         }
     }
 
-    // ── REGISTER ──────────────────────────────────────────────────────────────
-    void on_register(const uint8_t* buf, size_t len,
-                     const sockaddr_in& from, int fd) {
-        if (len < sizeof(RegPkt)) return;
-        const auto* r = (const RegPkt*)buf;
-
-        std::unique_lock<std::shared_mutex> lk(tbl_mtx);
-        bool is_new = (by_node.find(r->node_id) == by_node.end());
-
-        ClientEntry& c = by_node[r->node_id];
-        c.pub_addr  = from;
-        c.vpn_ip    = r->vpn_ip;
-        c.node_id   = r->node_id;
-        c.nat_delta = r->nat_delta;
-        c.last_seen = now_ms();
-        by_vpn[r->vpn_ip] = r->node_id;
-
-        // FIX2: maintain by_addr reverse map
-        by_addr[addr_key(from)] = r->node_id;
-
-        if (is_new)
-            printf("[Server] + Client  vpn=%-16s  pub=%-24s  node=0x%08X\n",
-                   ip4str(r->vpn_ip).c_str(), addrstr(from).c_str(), r->node_id);
-
-        // Build announcements under lock:
-        //   NEW client     → tell all existing about newcomer + newcomer about all
-        //   EXISTING client → re-send PEER_INFO of current peers to it (refresh)
-        // Also build an ACK (MSG_KEEPALIVE) to send back as heartbeat proof-of-life.
-        // FIX3: re-send PEER_INFO on every REGISTER so reconnecting clients get peers.
-        struct Ann { RegPkt pkt; sockaddr_in dst; };
-        std::vector<Ann> to_send;
-        to_send.reserve(by_node.size() * 2 + 1);
-
-        for (auto& [nid, ce] : by_node) {
-            if (nid == r->node_id) continue;
-
-            if (is_new) {
-                // Tell existing clients about the newcomer
-                RegPkt p1{};
-                p1.type = MSG_PEER_INFO; p1.node_id = c.node_id;
-                p1.vpn_ip = c.vpn_ip;   p1.udp_port = c.pub_addr.sin_port;
-                p1.nat_delta = c.nat_delta;
-                memcpy(p1.public_ip, &c.pub_addr.sin_addr, 4);
-                to_send.push_back({p1, ce.pub_addr});
-            }
-
-            // Tell registering client about this existing peer (new AND existing)
-            RegPkt p2{};
-            p2.type = MSG_PEER_INFO; p2.node_id = ce.node_id;
-            p2.vpn_ip = ce.vpn_ip;  p2.udp_port = ce.pub_addr.sin_port;
-            p2.nat_delta = ce.nat_delta;
-            memcpy(p2.public_ip, &ce.pub_addr.sin_addr, 4);
-            to_send.push_back({p2, from});
+    static PeerEnt entry_for(CPeer& c) { // call with c.m held
+        PeerEnt e{};
+        memcpy(e.pub, c.pub.data(), 32);
+        e.vpn_ip = c.vpn_ip; e.online = c.online ? 1 : 0;
+        if (c.online) {
+            memcpy(e.ip, &c.addr.sin_addr, 4);
+            e.port = c.addr.sin_port; e.nat_delta = c.nat_delta;
         }
-        lk.unlock();
+        return e;
+    }
 
-        // FIX2: always ACK the REGISTER with MSG_KEEPALIVE so client sees server alive.
-        // Client updates t_srv_rx on any packet from server — this keeps it from
-        // declaring DEAD between T_REG_KA heartbeats.
-        KaPkt ack{}; ack.type = MSG_KEEPALIVE; ack.node_id = 0;
-        usend(fd, &ack, sizeof(ack), from);
+    void on_register(const PeerPtr& p, const uint8_t* body, int fd) {
+        RegMsg rm; memcpy(&rm, body, sizeof(rm));
+        bool announce; PeerEnt mine;
+        {
+            std::lock_guard<std::mutex> lk(p->m);
+            bool came = !p->online;
+            p->online = true; p->nat_delta = rm.nat_delta;
+            announce = came || p->announced.sin_addr.s_addr != p->addr.sin_addr.s_addr
+                            || p->announced.sin_port != p->addr.sin_port;
+            p->announced = p->addr;
+            mine = entry_for(*p);
+            if (came)
+                printf("[Server] + Client  vpn=%-16s  pub=%-24s  %s\n",
+                       ip4str(p->vpn_ip).c_str(), addrstr(p->addr).c_str(), p->name.c_str());
+        }
 
-        // Send PEER_INFO announcements (burst 3x for reliability)
-        for (int burst = 0; burst < 3; burst++)
-            for (auto& a : to_send)
-                usend(fd, &a.pkt, sizeof(a.pkt), a.dst);
+        // The reply lists every authorized device, online or not. A client
+        // drops peers that stop being listed, which is how revocation reaches
+        // direct client-to-client links.
+        std::vector<PeerPtr> others; std::vector<PeerEnt> ents;
+        {
+            std::shared_lock<std::shared_mutex> lk(tbl_mtx);
+            for (auto& [ip, c] : by_vpn) {
+                if (c == p) continue;
+                std::lock_guard<std::mutex> plk(c->m);
+                ents.push_back(entry_for(*c));
+                if (c->online) others.push_back(c);
+            }
+        }
+        uint8_t out[sec::DATA_HDR + 1 + PEERS_PER_MSG*sizeof(PeerEnt) + sec::TAG];
+        uint8_t* pt = out + sec::DATA_HDR;
+        WelcomeMsg w{p->vpn_ip, self_vpn_ip};
+        pt[0] = IN_WELCOME; memcpy(pt+1, &w, sizeof(w));
+        send_in(*p, out, 1+sizeof(w), fd);
+        for (size_t i = 0; i < ents.size(); i += PEERS_PER_MSG) {
+            size_t k = std::min(PEERS_PER_MSG, ents.size() - i);
+            pt[0] = IN_PEERS; memcpy(pt+1, &ents[i], k*sizeof(PeerEnt));
+            send_in(*p, out, 1 + k*sizeof(PeerEnt), fd);
+        }
+        if (announce)
+            for (auto& c : others) {
+                pt[0] = IN_PEERS; memcpy(pt+1, &mine, sizeof(mine));
+                send_in(*c, out, 1+sizeof(mine), fd);
+            }
+    }
+
+    // Client → client via us. Only the hop encryption is ours; the frame
+    // inside is sealed between the two clients. Re-sealed in place.
+    void on_relay(CPeer& src, uint8_t* buf, size_t n, int fd) {
+        uint8_t* pt = buf + sec::DATA_HDR;
+        if (n < 1+4+1 || pt[5] < sec::F_INIT || pt[5] > sec::F_DATA) return;
+        size_t wire = sec::DATA_HDR + n + sec::TAG;
+        stat_rx.fetch_add(wire, std::memory_order_relaxed);
+        uint32_t dst; memcpy(&dst, pt+1, 4);
+        PeerPtr d;
+        { std::shared_lock<std::shared_mutex> lk(tbl_mtx);
+          auto it = by_vpn.find(dst);
+          if (it == by_vpn.end()) return;
+          d = it->second; }
+        if (d.get() == &src) return;
+        { std::lock_guard<std::mutex> lk(d->m); if (!d->online) return; }
+        memcpy(pt+1, &src.vpn_ip, 4); // authenticated source, not client-supplied
+        if (send_in(*d, buf, n, fd)) stat_fwd.fetch_add(wire, std::memory_order_relaxed);
     }
 
     // ── Server-as-peer: own TUN device, reachable at self_vpn_ip ──────────────
@@ -623,9 +792,6 @@ struct Server {
         std::string ifname;
         tun_fd = open_linux_tun(vpn_ip, prefix, mtu, "tun0", ifname);
         self_vpn_ip  = inet_addr(vpn_ip);
-        uint32_t h32 = self_vpn_ip; h32 ^= h32>>16; h32 *= 0x45d9f3b; h32 ^= h32>>16;
-        self_node_id = h32;
-        self_tun_thread = std::thread([this]{ self_tun_reader(); });
 #elif defined(_WIN32)
         if (!g_wintun.load())
             throw std::runtime_error(
@@ -664,9 +830,6 @@ struct Server {
         printf("[TUN] ReVPNS0 (Wintun)  ip=%s/%d  mtu=%d\n", vpn_ip, prefix, mtu);
 
         self_vpn_ip  = inet_addr(vpn_ip);
-        uint32_t h32 = self_vpn_ip; h32 ^= h32>>16; h32 *= 0x45d9f3b; h32 ^= h32>>16;
-        self_node_id = h32;
-        self_tun_thread = std::thread([this]{ self_tun_reader(); });
 #else
         (void)vpn_ip; (void)prefix; (void)mtu;
         throw std::runtime_error(
@@ -690,58 +853,20 @@ struct Server {
 #endif
     }
 
-    // Decrypt (if needed) an inbound DATA/DATA_ENC packet addressed to the
-    // server's own VPN IP and hand it to the local TUN, instead of
-    // forwarding it to another client.
-    void deliver_to_self(const uint8_t* buf, size_t len) {
-#if defined(__linux__) || defined(_WIN32)
-        if (len < DHSZ+1) return;
-        const auto* h = (const DataHdr*)buf;
-        uint16_t plen = h->payload_len;
-        if (h->type == MSG_DATA) {
-            if (DHSZ+plen > len) return;
-            self_tun_write(buf+DHSZ, plen);
-        } else if (h->type == MSG_DATA_ENC) {
-            if (DHSZ+plen+8 > len) return;
-            uint64_t nc; memcpy(&nc, buf+DHSZ+plen, 8);
-            static thread_local uint8_t plain[MAX_TUN_PKT];
-            if (plen > sizeof(plain)) return;
-            xcrypt(buf+DHSZ, plain, plen, nc);
-            self_tun_write(plain, plen);
-        }
-#else
-        (void)buf; (void)len;
-#endif
-    }
-
-    // Server-originated traffic: TUN -> a client, addressed by the routing
-    // table exactly like a normal client's send_vpn().
-    void send_self(const uint8_t* pkt, size_t len, uint32_t dst_vpn) {
-        if (!len || len > MAX_TUN_PKT || worker_fds.empty()) return;
-        sockaddr_in dst{};
-        {
-            std::shared_lock<std::shared_mutex> lk(tbl_mtx);
-            auto it = by_vpn.find(dst_vpn);
-            if (it == by_vpn.end()) return;
-            auto cit = by_node.find(it->second);
-            if (cit == by_node.end()) return;
-            dst = cit->second.pub_addr;
-        }
-        static thread_local uint8_t obuf[MAX_TUN_PKT + DHSZ + 8];
-        auto* h = (DataHdr*)obuf;
-        h->src_vpn = self_vpn_ip; h->dst_vpn = dst_vpn; h->payload_len = (uint16_t)len;
-        int fd = worker_fds[0];
-        if (self_encrypt) {
-            h->type = MSG_DATA_ENC;
-            uint64_t nc = self_nonce++;
-            xcrypt(pkt, obuf+DHSZ, len, nc);
-            memcpy(obuf+DHSZ+len, &nc, 8);
-            usend(fd, obuf, DHSZ+len+8, dst);
-        } else {
-            h->type = MSG_DATA;
-            memcpy(obuf+DHSZ, pkt, len);
-            usend(fd, obuf, DHSZ+len, dst);
-        }
+    // Server-originated traffic: TUN -> a client. `buf` has DATA_HDR+1 bytes
+    // of room before the packet, which starts at buf+DATA_HDR+1.
+    void send_self(uint8_t* buf, size_t len) {
+        const uint8_t* pkt = buf + sec::DATA_HDR + 1;
+        if (len < 20 || len > MAX_TUN_PKT || (pkt[0] >> 4) != 4 || worker_fds.empty()) return;
+        uint32_t dst; memcpy(&dst, pkt+16, 4);
+        if (!inner_ok(pkt, len, self_vpn_ip, dst)) return;
+        PeerPtr p;
+        { std::shared_lock<std::shared_mutex> lk(tbl_mtx);
+          auto it = by_vpn.find(dst);
+          if (it == by_vpn.end()) return;
+          p = it->second; }
+        buf[sec::DATA_HDR] = IN_DATA;
+        send_in(*p, buf, 1+len, worker_fds[0]);
     }
 
     void self_tun_reader() {
@@ -753,6 +878,7 @@ struct Server {
         // to server-as-peer's own outbound traffic, same category of bug
         // as the client/decentralized loops' old fixed poll timeout.
         static uint8_t buf[65536];
+        constexpr size_t ROOM = sec::DATA_HDR + 1;
         pollfd pfd{ tun_fd, POLLIN, 0 };
         while (running.load(std::memory_order_relaxed)) {
             int ready = poll(&pfd, 1, 200);
@@ -760,20 +886,19 @@ struct Server {
             if (ready == 0) continue; // timeout, just re-check running
 
             while (true) {
-                ssize_t r = read(tun_fd, buf, sizeof(buf));
+                ssize_t r = read(tun_fd, buf+ROOM, sizeof(buf)-ROOM-sec::TAG);
                 if (r <= 0) {
                     if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) goto linux_done;
                     break;
                 }
-                if (r < 20) continue;
-                uint32_t dst; memcpy(&dst, buf+16, 4);
-                send_self(buf, (size_t)r, dst);
+                send_self(buf, (size_t)r);
             }
         }
         linux_done:;
 #elif defined(_WIN32)
         // Same idea on Windows: wait on Wintun's real read-wait event
         // instead of Sleep(2)-ing between checks.
+        static uint8_t buf[sec::DATA_HDR + 1 + MAX_TUN_PKT + sec::TAG];
         HANDLE hTunEvt = g_wintun.GetReadWaitEvent(wintun_session);
         while (running.load(std::memory_order_relaxed)) {
             WaitForSingleObject(hTunEvt, 200); // 200ms just to re-check running
@@ -781,9 +906,9 @@ struct Server {
                 DWORD sz = 0;
                 uint8_t* pkt = g_wintun.ReceivePacket(wintun_session, &sz);
                 if (!pkt) break;
-                if (sz >= 20) {
-                    uint32_t dst; memcpy(&dst, pkt+16, 4);
-                    send_self(pkt, sz, dst);
+                if (sz <= MAX_TUN_PKT) {
+                    memcpy(buf + sec::DATA_HDR + 1, pkt, sz);
+                    send_self(buf, sz);
                 }
                 g_wintun.ReleaseReceivePacket(wintun_session, pkt);
             }
@@ -791,97 +916,14 @@ struct Server {
 #endif
     }
 
-    // ── VPN DATA routing ──────────────────────────────────────────────────────
-    void on_data(const uint8_t* buf, size_t len,
-                 const sockaddr_in& from, int fd) {
-        if (len < DHSZ) return;
-        const auto* h = (const DataHdr*)buf;
-        stat_rx.fetch_add(len, std::memory_order_relaxed);
-
-        // Server-as-peer: traffic addressed to the server's own VPN IP is
-        // delivered locally instead of relayed to another client.
-        if (self_vpn_ip && h->dst_vpn == self_vpn_ip) {
-            deliver_to_self(buf, len);
-            stat_fwd.fetch_add(len, std::memory_order_relaxed);
-            return;
-        }
-
-        // FIX1: collect destination(s) under lock, send OUTSIDE lock
-        sockaddr_in              unicast_dst{};
-        bool                     is_unicast = false;
-        std::vector<sockaddr_in> bcast_dsts;
-
-        {
-            std::shared_lock<std::shared_mutex> lk(tbl_mtx);
-
-            auto sit = by_vpn.find(h->src_vpn);
-            if (sit != by_vpn.end()) {
-                auto cit = by_node.find(sit->second);
-                if (cit != by_node.end())
-                    cit->second.last_seen.store(now_ms(),
-                                                std::memory_order_relaxed);
-            }
-
-            if (h->dst_vpn == 0) {
-                uint32_t skip = (sit != by_vpn.end()) ? sit->second : 0;
-                collect_broadcast(skip, bcast_dsts);
-            } else {
-                auto dit = by_vpn.find(h->dst_vpn);
-                if (dit != by_vpn.end())
-                    is_unicast = collect_unicast(dit->second, unicast_dst);
-            }
-        } // lock released before any sendto
-
-        if (is_unicast) {
-            usend(fd, buf, len, unicast_dst);
-            stat_fwd.fetch_add(len, std::memory_order_relaxed);
-        } else {
-            for (auto& dst : bcast_dsts) {
-                usend(fd, buf, len, dst);
-                stat_fwd.fetch_add(len, std::memory_order_relaxed);
-            }
-        }
-    }
-
-    // ── PUNCH / PUNCH_ACK forwarding ──────────────────────────────────────────
-    void on_punch(const uint8_t* buf, size_t len,
-                  const sockaddr_in& from, int fd) {
-        if (len < PUNCH_V1) return;
-
-        // FIX1+FIX2: O(1) lookup, collect addrs under lock, send outside
-        std::vector<sockaddr_in> dsts;
-        {
-            std::shared_lock<std::shared_mutex> lk(tbl_mtx);
-            uint32_t skip_node = 0;
-            auto ait = by_addr.find(addr_key(from));
-            if (ait != by_addr.end()) skip_node = ait->second;
-            collect_broadcast(skip_node, dsts);
-        }
-        for (auto& dst : dsts)
-            usend(fd, buf, len, dst);
-    }
-
-    void on_keepalive(const uint8_t* buf, size_t len) {
-        if (len < sizeof(KaPkt)) return;
-        const auto* k = (const KaPkt*)buf;
-        // FIX1+6: shared_lock sufficient — last_seen is atomic
-        std::shared_lock<std::shared_mutex> lk(tbl_mtx);
-        auto it = by_node.find(k->node_id);
-        if (it != by_node.end())
-            it->second.last_seen.store(now_ms(), std::memory_order_relaxed);
-    }
-
     // ── Per-packet dispatch ───────────────────────────────────────────────────
-    void dispatch(const uint8_t* buf, size_t len,
-                  const sockaddr_in& from, int fd) {
+    // `buf` is decrypted and re-encrypted in place.
+    void dispatch(uint8_t* buf, size_t len, const sockaddr_in& from, int fd) {
         if (!len) return;
-        switch ((Msg)buf[0]) {
-        case MSG_REGISTER:                  on_register(buf,len,from,fd); break;
-        case MSG_DATA: case MSG_DATA_ENC:   on_data(buf,len,from,fd);     break;
-        case MSG_PUNCH: case MSG_PUNCH_ACK:
-        case MSG_REACH:                     on_punch(buf,len,from,fd);    break;
-        case MSG_KEEPALIVE:                 on_keepalive(buf,len);         break;
-        default: break;
+        switch (buf[0]) {
+        case sec::F_DATA: on_session(buf, len, from, fd); break;
+        case sec::F_INIT: on_init(buf, len, from, fd);    break;
+        default: break; // includes every protocol v1 packet type
         }
     }
 
@@ -934,7 +976,7 @@ struct Server {
                 if (n <= 0) break; // EAGAIN = buffer empty
 
                 for (int i = 0; i < n; i++)
-                    dispatch(reinterpret_cast<uint8_t*>(bufs[i]),
+                    dispatch(bufs[i],
                              msgs[i].msg_len, addrs[i], fd);
             }
 #else
@@ -959,31 +1001,27 @@ struct Server {
 
     // ── Cleanup thread ────────────────────────────────────────────────────────
     void cleanup_loop() {
+        int tick = 0;
         while (running.load()) {
-            std::this_thread::sleep_for(std::chrono::seconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (++tick % 10) continue;      // every 2 s
+            reload_auth();
             uint64_t now = now_ms();
-            std::vector<uint32_t> expired;
-
-            {
-                std::shared_lock<std::shared_mutex> lk(tbl_mtx);
-                for (auto& [nid, c] : by_node)
-                    // FIX4: last_seen is atomic, must use .load()
-                    if (now - c.last_seen.load(std::memory_order_relaxed)
-                            > CLIENT_TTL)
-                        expired.push_back(nid);
-            }
-
-            if (!expired.empty()) {
-                std::unique_lock<std::shared_mutex> lk(tbl_mtx);
-                for (uint32_t nid : expired) {
-                    auto it = by_node.find(nid);
-                    if (it == by_node.end()) continue;
+            std::unique_lock<std::shared_mutex> lk(tbl_mtx);
+            for (auto& [key, p] : by_key) {
+                std::lock_guard<std::mutex> plk(p->m);
+                if (p->online && now - p->last_seen.load(std::memory_order_relaxed) > CLIENT_TTL) {
                     printf("[Server] - Expired vpn=%-16s  pub=%s\n",
-                           ip4str(it->second.vpn_ip).c_str(),
-                           addrstr(it->second.pub_addr).c_str());
-                    by_vpn.erase(it->second.vpn_ip);
-                    by_addr.erase(addr_key(it->second.pub_addr)); // FIX5
-                    by_node.erase(it);
+                           ip4str(p->vpn_ip).c_str(), addrstr(p->addr).c_str());
+                    p->online = false;
+                }
+                // Forget dead keys, so they can't be recovered from memory later
+                for (SessionPtr* s : {&p->cur, &p->prev, &p->next}) {
+                    if (!*s) continue;
+                    uint64_t max = s == &p->next ? 30000 : sec::REJECT_MS;
+                    if ((*s)->age() < max) continue;
+                    by_idx.erase((*s)->local_idx);
+                    s->reset();
                 }
             }
         }
@@ -992,20 +1030,31 @@ struct Server {
     void print_status() {
         std::shared_lock<std::shared_mutex> lk(tbl_mtx);
         uint64_t now = now_ms();
-        printf("[Server] clients=%zu  rx=%llu B  fwd=%llu B\n",
-               by_node.size(),
-               (unsigned long long)stat_rx.load(),
-               (unsigned long long)stat_fwd.load());
-        for (auto& [nid, c] : by_node)
-            printf("         vpn=%-16s  pub=%-24s  idle=%llus\n",
-                   ip4str(c.vpn_ip).c_str(), addrstr(c.pub_addr).c_str(),
-                   (unsigned long long)((now-c.last_seen.load())/1000));
+        std::string rows; size_t on = 0;
+        for (auto& [ip, c] : by_vpn) {
+            std::lock_guard<std::mutex> plk(c->m);
+            if (!c->online) continue;
+            on++;
+            char b[200];
+            snprintf(b, sizeof(b), "         vpn=%-16s  pub=%-24s  idle=%llus  %.40s\n",
+                     ip4str(c->vpn_ip).c_str(), addrstr(c->addr).c_str(),
+                     (unsigned long long)((now-c->last_seen.load())/1000), c->name.c_str());
+            rows += b;
+        }
+        printf("[Server] clients=%zu/%zu  rx=%llu B  fwd=%llu B\n%s", on, by_key.size(),
+               (unsigned long long)stat_rx.load(), (unsigned long long)stat_fwd.load(),
+               rows.c_str());
     }
 
 #ifdef WITH_XDP
     void run_xdp() {
         // Compile BPF program
-        std::string obj = "/tmp/xdp_kern.o";
+        // Kept next to the engine binary (where CMake puts it), not in /tmp:
+        // this gets loaded into the kernel as root, so no other user may be
+        // able to plant or swap it.
+        char exe[4096]; ssize_t en = readlink("/proc/self/exe", exe, sizeof(exe)-1);
+        std::string obj(exe, en > 0 ? (size_t)en : 0);
+        obj = obj.substr(0, obj.rfind('/') + 1) + "xdp_kern.o";
         if (access("xdp_kern.c", R_OK) == 0) {
             // linux/bpf.h transitively needs asm/types.h, which plain
             // /usr/include doesn't carry -- it lives under the
@@ -1026,7 +1075,7 @@ struct Server {
                 pclose(fp);
             }
             std::string cc = "clang -O2 -g -target bpf -I/usr/include -I/usr/include/" +
-                arch_inc + " -c xdp_kern.c -o " + obj + " 2>&1";
+                arch_inc + " -c xdp_kern.c -o '" + obj + "' 2>&1";
             if (system(cc.c_str()) != 0) {
                 fprintf(stderr,"[XDP] compile failed, fallback to recvmmsg\n");
                 xdp_ifname=""; run(); return;
@@ -1046,8 +1095,13 @@ struct Server {
             xdp_ifname=""; run(); return;
         }
 
-        auto dispatch_fn = [this](const uint8_t* b, size_t l,
-                                  const sockaddr_in& f){ dispatch(b,l,f,-1); };
+        // dispatch() works in place, and the ring's memory isn't ours to change
+        auto dispatch_fn = [this](const uint8_t* b, size_t l, const sockaddr_in& f) {
+            static thread_local uint8_t copy[RX_SLOT];
+            if (l > sizeof(copy)) return;
+            memcpy(copy, b, l);
+            dispatch(copy, l, f, -1);
+        };
 
         std::vector<std::unique_ptr<XdpWorker>> workers;
         std::vector<std::thread> threads;
@@ -1067,7 +1121,8 @@ struct Server {
         while (!g_quit) {
             poll(&sfd,1,2000);
             if (sfd.revents & POLLIN) {
-                char ln[32]={}; read(STDIN_FILENO,ln,sizeof(ln)-1);
+                char ln[32]={};
+                if (read(STDIN_FILENO,ln,sizeof(ln)-1)==0) sfd.fd=-1; // EOF: stop polling it
                 if (ln[0]=='s'||ln[0]=='S') print_status();
                 if (ln[0]=='q'||ln[0]=='Q') g_quit=true;
             }
@@ -1102,6 +1157,8 @@ struct Server {
             printf("[Server] Worker %d: fd=%d\n", i, worker_fds.back());
         }
 
+        if (self_vpn_ip) self_tun_thread = std::thread([this]{ self_tun_reader(); });
+
         // Start workers
         std::vector<std::thread> threads;
         for (int i = 0; i < n_workers; i++)
@@ -1126,7 +1183,9 @@ struct Server {
             poll(&sfd, 1, 2000);
             if (sfd.revents & POLLIN) {
                 char line[32]={};
-                if (read(STDIN_FILENO, line, sizeof(line)-1) > 0) {
+                ssize_t r = read(STDIN_FILENO, line, sizeof(line)-1);
+                if (r == 0) sfd.fd = -1; // EOF (systemd, </dev/null): don't spin on it
+                if (r > 0) {
                     switch (line[0]) {
                     case 's': case 'S': print_status(); break;
                     case 'q': case 'Q': g_quit = true; break;
@@ -1184,7 +1243,7 @@ bool p2p_is_private_ipv4(uint32_t be_addr) {
 // tokens instead). Living here, above Client, lets Client::do_register()
 // call p2p_detect_nat_delta() too, so the server-introduced P2P path gets
 // the same wide/common-port punch prediction as decentralized mode — see
-// RegPkt::nat_delta below and on_peer_info()/on_punch's use of it.
+// PeerEnt::nat_delta and tick_p2p()'s use of it.
 #define P2P_MAGIC_COOKIE 0x2112A442
 #define P2P_STUN_SERVER_IP "74.125.250.129" // stun.l.google.com, one of several A records
 #define P2P_STUN_SERVER_PORT 19302
@@ -1246,6 +1305,7 @@ bool p2p_get_public_address(std::string& ip_out, uint16_t& port_out, int sock) {
     req[5] = (P2P_MAGIC_COOKIE >> 16) & 0xFF;
     req[6] = (P2P_MAGIC_COOKIE >> 8) & 0xFF;
     req[7] = P2P_MAGIC_COOKIE & 0xFF;
+    randombytes_buf(req+8, 12); // transaction ID: unguessable, so replies can't be forged blind
 
     if (sendto(sock, (const char*)req, sizeof(req), 0, (sockaddr*)&stun_addr, sizeof(stun_addr)) < 0) {
         perror("sendto STUN");
@@ -1268,6 +1328,11 @@ bool p2p_get_public_address(std::string& ip_out, uint16_t& port_out, int sock) {
     ssize_t n = recvfrom(sock, (char*)resp, sizeof(resp), 0, (sockaddr*)&from, &from_len);
     if (n <= 0) {
         perror("recvfrom STUN");
+        return false;
+    }
+    if (n < 20 || from.sin_addr.s_addr != stun_addr.sin_addr.s_addr ||
+        from.sin_port != stun_addr.sin_port || memcmp(resp+4, req+4, 16) != 0) {
+        fprintf(stderr, "STUN: ignored a reply that doesn't match our request\n");
         return false;
     }
 
@@ -1317,10 +1382,30 @@ int p2p_detect_nat_delta(uint16_t base_local_port) {
 enum class CommMode { RELAY, P2P };
 enum class P2PSt    { NONE, PUNCHING, DIRECT, FALLBACK };
 
+// Key-exchange state for one remote party (the server, or another client).
+struct Link {
+    sec::Key    pub{};
+    SessionPtr  cur, prev, next;       // next = we answered, not yet confirmed
+    sec::HsInit hs;                    // our own handshake in flight
+    uint64_t    t_hs     = 0;          // last handshake / handshake request sent
+    int         hs_n     = 0;          // attempts since the last success
+    uint64_t    last_stamp = 0;        // newest handshake stamp accepted
+    uint64_t    t_unans  = 0;          // first data sent that nothing came back for
+    uint64_t    t_keep   = 0;          // when to confirm one-way incoming data
+    bool ready() const { return cur && cur->usable(); }
+};
+
 struct Peer {
-    sockaddr_in addr;
-    uint32_t    vpn_ip;
-    uint32_t    node_id;
+    sockaddr_in addr{};
+    uint32_t    vpn_ip = 0;
+    Link        link;
+    sec::Key    ctl{};               // control-box key shared with this peer
+    bool        initiator = false;   // exactly one side of each pair starts handshakes
+    bool        online    = true;
+    uint64_t    epoch     = 0;       // last server peer list that included it
+    uint64_t    ctl_stamp[C_TYPES] = {}; // newest stamp seen per message type
+    uint64_t    challenge = 0, old_challenge = 0; // in our latest punches
+
     sockaddr_in lan_addr{};     // optional same-LAN candidate (hairpin-NAT fallback)
     bool        has_lan  = false;
     P2PSt       st        = P2PSt::NONE;
@@ -1347,15 +1432,25 @@ struct Peer {
     bool tx_direct(uint64_t now) const {
         return direct() || (t_reach && now - t_reach < 3000);
     }
+    void start_punch(uint64_t now) {
+        st = P2PSt::PUNCHING; t_pstart = now; t_punch = 0; punch_n = 0; gave_up = false;
+    }
 };
+
+static bool same_addr(const sockaddr_in& a, const sockaddr_in& b) {
+    return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
+}
 
 struct Client {
     // Config
-    uint32_t    my_vpn;
-    uint32_t    my_node;
-    uint16_t    local_port;
-    CommMode    comm;
-    bool        enc_on;
+    sec::Identity me;
+    uint32_t    my_vpn = 0;
+    uint16_t    local_port = 0;
+    CommMode    comm = CommMode::RELAY;
+    bool        has_srv = true;       // false in decentralized mode
+    Link        srv_link;             // srv_link.pub = the server's pinned key
+    uint32_t    srv_vpn = 0;          // server's own VPN IP (0 = not on the mesh)
+    bool        fatal = false;
     sockaddr_in srv{};
     // Server port rotation for networks that block unusual UDP ports: when
     // the server is silent, move to the next port (same socket, same packets).
@@ -1383,23 +1478,27 @@ struct Client {
     void* wintun_session  = nullptr;
 #endif
 
-    // Peers (only touched by main loop — no lock needed)
+    // Peers by VPN IP (only touched by main loop — no lock needed)
     std::unordered_map<uint32_t, Peer>     peers;
-    std::unordered_map<uint32_t, uint32_t> vpn_to_node;
+    std::unordered_map<uint32_t, uint32_t> idx_owner; // session index → VPN IP, 0 = server
+    uint64_t    epoch = 0;      // counts the server's WELCOMEs
 
     // Stats
-    uint64_t tx = 0, rx = 0, nonce = 0;
+    uint64_t tx = 0, rx = 0;
 
     // Timers
     uint64_t t_reg     = 0;
-    uint64_t t_srv_rx  = 0;
+    uint64_t t_srv_rx  = 0;     // last AUTHENTICATED packet from the server
     uint64_t t_status  = 0;
     uint64_t t_netchk  = 0;
+    uint64_t t_start   = now_ms();
 
     // Punch timing constants
-    static constexpr uint64_t T_REG      =   500; // REGISTER interval (until server ACKs)
-    static constexpr uint64_t T_REG_KA   =  5000; // REGISTER heartbeat once connected (5s)
-    //   ↑ MUST be < T_SRVDEAD. Server ACKs every REGISTER so t_srv_rx stays fresh.
+    static constexpr uint64_t T_REG_KA   =  5000; // REGISTER heartbeat (5s)
+    static constexpr uint64_t T_HS       =  2000; // handshake retry interval
+    static constexpr uint64_t T_HS_SLOW  =  5000; //   …after a few failures
+    static constexpr uint64_t T_SILENT   = 12000; // no answer this long → new handshake
+    static constexpr uint64_t T_KEEP     =  4000; // confirm one-way traffic after this
     static constexpr uint64_t T_PUNCH    =  1000; // punch attempt interval
     static constexpr uint64_t T_PMAX     = 10000; // punch timeout → FALLBACK
     static constexpr uint64_t T_KA       =   500; // P2P keepalive interval
@@ -1410,6 +1509,7 @@ struct Client {
     static constexpr uint64_t T_NETCHK   =  5000; // IP change poll interval
     static constexpr uint64_t T_PORT_NEW = 10000; // never answered on this port → next
     static constexpr uint64_t T_PORT_OLD = 60000; // answered before, now silent → next
+    static constexpr uint64_t PEER_MISSED = 5;    // peer lists without it → removed
 
     void next_srv_port(uint64_t now, const char* why) {
         if (srv_ports.size() < 2) return;
@@ -1506,41 +1606,167 @@ struct Client {
         // this would be called (see main()'s client path).
     }
 
-    // ── VPN packet send ───────────────────────────────────────────────────────
-    void send_vpn(const uint8_t* pkt, size_t len, uint32_t dst_vpn) {
-        if (!len || len > MAX_TUN_PKT) return;
+    // ── Keys and sessions ─────────────────────────────────────────────────────
+    uint32_t new_idx() {
+        uint32_t i;
+        do i = randombytes_random(); while (!i || idx_owner.count(i));
+        return i;
+    }
+    void forget(SessionPtr& s) {
+        if (s) { idx_owner.erase(s->local_idx); s.reset(); }
+    }
+    void drop_link(Link& l) {
+        forget(l.cur); forget(l.prev); forget(l.next);
+        if (l.hs.live) { idx_owner.erase(l.hs.local_idx); l.hs.wipe(); }
+    }
+    void expire_link(Link& l) {
+        for (SessionPtr* s : {&l.cur, &l.prev, &l.next})
+            if (*s && (*s)->age() >= sec::REJECT_MS) forget(*s);
+    }
+    void promote(Link& l, SessionPtr s) {
+        forget(l.prev); l.prev = l.cur; l.cur = std::move(s);
+        l.hs_n = 0; l.t_unans = 0;
+    }
 
-        // Routing: direct P2P or via server
-        sockaddr_in dst = srv;
-        if (comm == CommMode::P2P) {
-            auto it = vpn_to_node.find(dst_vpn);
-            if (it != vpn_to_node.end()) {
-                auto pit = peers.find(it->second);
-                if (pit != peers.end()) {
-                    if (pit->second.direct())
-                        dst = pit->second.addr;
-                    else if (pit->second.tx_direct(now_ms()))
-                        dst = pit->second.reach_addr;
-                }
-            }
+    // Sends a complete frame to a peer: straight if there's a path, otherwise
+    // wrapped for the server to relay.
+    bool send_peer(Peer& p, const uint8_t* frame, size_t n) {
+        uint64_t now = now_ms();
+        if (comm == CommMode::P2P && p.tx_direct(now)) {
+            usend(udp_fd, frame, n, p.direct() ? p.addr : p.reach_addr);
+            return true;
         }
+        return send_relay(p, frame, n);
+    }
+    bool send_relay(Peer& p, const uint8_t* frame, size_t n) {
+        if (!has_srv || !srv_link.ready()) return false;
+        uint8_t b[512];
+        if (RELAY_ROOM + n + sec::TAG > sizeof(b)) return false;
+        b[sec::DATA_HDR] = IN_RELAY;
+        memcpy(b+sec::DATA_HDR+1, &p.vpn_ip, 4);
+        memcpy(b+RELAY_ROOM, frame, n);
+        size_t len = srv_link.cur->seal(b, 5+n);
+        if (!len) return false;
+        usend(udp_fd, b, len, srv);
+        return true;
+    }
+    void send_ctl(Peer& p, uint8_t type, const void* body, size_t n, const sockaddr_in& to) {
+        uint8_t b[sec::CTL_MAX];
+        size_t len = sec::ctl_seal(p.ctl, my_vpn, type, sec::fresh_stamp(), body, n, b);
+        if (len) usend(udp_fd, b, len, to);
+    }
+    void send_keep(Peer& p) {
+        if (!p.link.ready()) return;
+        uint8_t b[sec::DATA_HDR+1+sec::TAG];
+        b[sec::DATA_HDR] = IN_KEEP;
+        size_t len = p.link.cur->seal(b, 1);
+        if (len) send_peer(p, b, len);
+        p.link.t_keep = 0;
+    }
 
-        static uint8_t buf[MAX_TUN_PKT + DHSZ + 8];
-        auto* h = (DataHdr*)buf;
-        h->src_vpn = my_vpn; h->dst_vpn = dst_vpn;
-        h->payload_len = (uint16_t)len;
+    // who = 0: the server; otherwise a peer's VPN IP
+    void start_hs(Link& l, uint32_t who) {
+        if (l.hs.live) idx_owner.erase(l.hs.local_idx);
+        uint8_t b[sec::INIT_LEN];
+        l.t_hs = now_ms(); l.hs_n++;
+        if (!sec::make_init(me, l.pub, new_idx(), l.hs, b)) { l.hs.wipe(); return; }
+        idx_owner[l.hs.local_idx] = who;
+        if (!who) usend(udp_fd, b, sizeof(b), srv);
+        else      send_peer(peers[who], b, sizeof(b));
+    }
 
-        if (enc_on) {
-            h->type = MSG_DATA_ENC;
-            uint64_t nc = nonce++;
-            xcrypt(pkt, buf+DHSZ, len, nc);
-            memcpy(buf+DHSZ+len, &nc, 8);
-            usend(udp_fd, buf, DHSZ+len+8, dst);
+    void on_init(const uint8_t* buf, size_t len, const sockaddr_in& from, uint32_t relayed_by) {
+        if (!sec::mac1_ok(me.pub, buf, len)) return;
+        sec::HsResp hs;
+        if (!sec::read_init(me, buf, len, hs)) return;
+        Peer* p = nullptr;
+        for (auto& [ip, q] : peers) if (q.link.pub == hs.rs) { p = &q; break; }
+        if (!p || p->initiator || (relayed_by && relayed_by != p->vpn_ip)) return;
+        if (hs.stamp <= p->link.last_stamp) return;
+        p->link.last_stamp = hs.stamp;
+        auto ses = std::make_shared<sec::Session>();
+        uint8_t out[sec::RESP_LEN];
+        if (!sec::make_resp(hs, new_idx(), out, *ses)) return;
+        forget(p->link.next);
+        p->link.next = ses;
+        idx_owner[ses->local_idx] = p->vpn_ip;
+        if (relayed_by) send_relay(*p, out, sizeof(out));
+        else            usend(udp_fd, out, sizeof(out), from);
+    }
+
+    void on_resp(const uint8_t* buf, size_t len, uint32_t relayed_by) {
+        if (len != sec::RESP_LEN) return;
+        auto it = idx_owner.find(sec::get32(buf+1));
+        if (it == idx_owner.end()) return;
+        uint32_t who = it->second;
+        if (relayed_by && relayed_by != who) return;
+        Link* l = &srv_link;
+        if (who) {
+            auto pit = peers.find(who);
+            if (pit == peers.end()) return;
+            l = &pit->second.link;
+        }
+        auto ses = std::make_shared<sec::Session>();
+        if (!sec::read_resp(me, l->hs, buf, len, *ses)) return;
+        l->hs.wipe();              // its index now belongs to the session
+        bool first = !l->ready();
+        promote(*l, ses);
+        if (who) {
+            Peer& p = peers[who];
+            if (first) printf("[Key] Secure link with vpn=%s ready\n", ip4str(who).c_str());
+            send_keep(p);          // proves to the peer that we hold the keys
         } else {
-            h->type = MSG_DATA;
-            memcpy(buf+DHSZ, pkt, len);
-            usend(udp_fd, buf, DHSZ+len, dst);
+            if (!t_srv_rx) printf("[Key] Server identity verified, secure link ready\n");
+            server_alive();
+            do_register();
         }
+    }
+
+    void server_alive() {
+        t_srv_rx = now_ms();
+        if (!port_ok) {
+            port_ok = true;
+            if (srv_ports.size() > 1)
+                printf("[Client] Server reachable on UDP %u\n", ntohs(srv.sin_port));
+        }
+    }
+
+    // ── VPN packet send ───────────────────────────────────────────────────────
+    // `buf` has PKT_ROOM bytes of room before the packet and 2*TAG after it.
+    void send_vpn(uint8_t* buf, size_t len) {
+        const uint8_t* pkt = buf + PKT_ROOM;
+        if (len < 20 || len > MAX_TUN_PKT || (pkt[0] >> 4) != 4) return;
+        uint32_t dst; memcpy(&dst, pkt+16, 4);
+        if (!inner_ok(pkt, len, my_vpn, dst)) return; // receivers would drop it
+        uint8_t* frame = buf + RELAY_ROOM;
+        frame[sec::DATA_HDR] = IN_DATA;
+
+        if (has_srv && srv_vpn && dst == srv_vpn) {
+            if (!srv_link.ready()) return;
+            size_t n = srv_link.cur->seal(frame, 1+len);
+            if (n) { usend(udp_fd, frame, n, srv); tx += len; }
+            return;
+        }
+        auto it = peers.find(dst);
+        if (it == peers.end()) return;
+        Peer& p = it->second;
+        if (!p.link.ready()) return;  // tick_links() is already setting one up
+        uint64_t now = now_ms();
+        bool straight = comm == CommMode::P2P && p.tx_direct(now);
+        if (!straight && !(has_srv && srv_link.ready())) return;
+        size_t n = p.link.cur->seal(frame, 1+len);
+        if (!n) return;
+        if (straight) {
+            usend(udp_fd, frame, n, p.direct() ? p.addr : p.reach_addr);
+        } else {
+            buf[sec::DATA_HDR] = IN_RELAY;
+            memcpy(buf+sec::DATA_HDR+1, &p.vpn_ip, 4);
+            n = srv_link.cur->seal(buf, 5+n);
+            if (!n) return;
+            usend(udp_fd, buf, n, srv);
+        }
+        if (!p.link.t_unans) p.link.t_unans = now;
+        p.link.t_keep = 0;
         tx += len;
     }
 
@@ -1558,137 +1784,119 @@ struct Client {
 #endif
     }
 
-    void inject_tun(const uint8_t* buf, size_t len) {
-#if !defined(__linux__) && !defined(_WIN32)
-        (void)buf; (void)len; // unreachable — no TUN on this build (see setup_tun())
-#else
-        if (len < DHSZ+1) return;
-        const auto* h = (const DataHdr*)buf;
-        uint16_t plen = h->payload_len;
-        if (h->type == MSG_DATA) {
-            if (DHSZ+plen > len) return;
-            tun_write(buf+DHSZ, plen); rx += plen;
-        } else if (h->type == MSG_DATA_ENC) {
-            if (DHSZ+plen+8 > len) return;
-            uint64_t nc; memcpy(&nc, buf+DHSZ+plen, 8);
-            static uint8_t plain[MAX_TUN_PKT];
-            if (plen > sizeof(plain)) return;
-            xcrypt(buf+DHSZ, plain, plen, nc);
-            tun_write(plain, plen); rx += plen;
-        }
-#endif
-    }
-
     void do_register() {
-        RegPkt p{}; p.type = MSG_REGISTER;
-        p.node_id = my_node; p.vpn_ip = my_vpn;
-        p.udp_port = htons(local_port);
-        p.nat_delta = nat_delta;
-        usend(udp_fd, &p, sizeof(p), srv);
         t_reg = now_ms();
+        if (!srv_link.ready()) return;
+        uint8_t b[sec::DATA_HDR+1+sizeof(RegMsg)+sec::TAG];
+        RegMsg r{nat_delta};
+        b[sec::DATA_HDR] = IN_REGISTER; memcpy(b+sec::DATA_HDR+1, &r, sizeof(r));
+        size_t n = srv_link.cur->seal(b, 1+sizeof(r));
+        if (n) usend(udp_fd, b, n, srv);
     }
 
     // ── Packet handlers ───────────────────────────────────────────────────────
 
-    void on_peer_info(const RegPkt* r) {
-        if (r->node_id == my_node) return;
+    void on_welcome(const WelcomeMsg& w) {
+        if (w.vpn_ip != my_vpn) {
+            printf("[FATAL] The server has this device registered as %s, but it was "
+                   "started with --vpn-ip %s\n",
+                   ip4str(w.vpn_ip).c_str(), ip4str(my_vpn).c_str());
+            fatal = true; g_quit = true;
+            return;
+        }
+        if (w.server_vpn != srv_vpn && w.server_vpn)
+            printf("[Client] Server is on the mesh at %s\n", ip4str(w.server_vpn).c_str());
+        srv_vpn = w.server_vpn;
+        // Peers missing from several lists in a row were revoked on the server
+        epoch++;
+        for (auto it = peers.begin(); it != peers.end(); ) {
+            if (epoch - it->second.epoch <= PEER_MISSED) { ++it; continue; }
+            printf("[Peer] vpn=%s is no longer authorized — removed\n", ip4str(it->first).c_str());
+            drop_link(it->second.link);
+            it = peers.erase(it);
+        }
+    }
 
-        // Check for duplicate / update
-        bool is_new = (peers.find(r->node_id) == peers.end());
-        Peer& p     = peers[r->node_id];
+    bool init_peer(Peer& p, const sec::Key& pub, uint32_t vpn) {
+        p.link.pub = pub; p.vpn_ip = vpn;
+        p.initiator = me.pub < pub;
+        return sec::ctl_key(me, pub, p.ctl);
+    }
 
-        p.vpn_ip         = r->vpn_ip;
-        p.node_id        = r->node_id;
+    void on_peer_ent(const PeerEnt& e) {
+        sec::Key pub; memcpy(pub.data(), e.pub, 32);
+        if (!e.vpn_ip || e.vpn_ip == my_vpn || e.vpn_ip == srv_vpn || pub == me.pub) return;
+
+        auto it = peers.find(e.vpn_ip);
+        if (it != peers.end() && it->second.link.pub != pub) { // address reassigned
+            drop_link(it->second.link);
+            peers.erase(it); it = peers.end();
+        }
+        bool is_new = it == peers.end();
+        Peer& p = peers[e.vpn_ip];
+        if (is_new && !init_peer(p, pub, e.vpn_ip)) { peers.erase(e.vpn_ip); return; }
+        bool was_online = !is_new && p.online;
+        p.epoch = epoch; p.online = e.online;
+        // An offline flag only means the server lost it: a working direct
+        // link stays up, and there's no address to learn from this entry.
+        if (!p.online) return;
+
         sockaddr_in adv{};
         adv.sin_family   = AF_INET;
-        adv.sin_port     = r->udp_port; // already BE
-        memcpy(&adv.sin_addr, r->public_ip, 4);
-        bool changed = is_new || adv.sin_addr.s_addr != p.adv.sin_addr.s_addr
-                                || adv.sin_port != p.adv.sin_port;
+        adv.sin_port     = e.port; // already BE
+        memcpy(&adv.sin_addr, e.ip, 4);
+        bool came    = !was_online;
+        bool changed = came || !same_addr(adv, p.adv);
         p.adv = adv;
         // The server announces the address IT sees. Behind a symmetric /
         // multi-IP NAT the peer's mapping toward US differs, and the one
         // its packets actually arrive from is the one that works. Keep that
         // learned address while the link is alive; take the server's only
         // for a new peer or when the announcement itself changed.
-        bool live = p.direct() || (p.t_heard && now_ms() - p.t_heard < 5000);
-        if (is_new || (changed && !live)) p.addr = adv;
-        p.nat_delta      = r->nat_delta; // see tick_p2p()'s wide-prediction probes
-        vpn_to_node[r->vpn_ip] = r->node_id;
+        uint64_t now = now_ms();
+        bool live = p.direct() || (p.t_heard && now - p.t_heard < 5000);
+        if (changed && !live) p.addr = adv;
+        p.nat_delta = e.nat_delta; // see tick_p2p()'s wide-prediction probes
+        if (!changed) return;
 
-        char ip[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, r->public_ip, ip, sizeof(ip));
-        printf("[Peer] vpn=%-16s  pub=%s:%u  node=0x%08X%s\n",
-               ip4str(r->vpn_ip).c_str(), ip, ntohs(r->udp_port), r->node_id,
-               is_new ? "" : " (updated)");
+        printf("[Peer] vpn=%-16s  pub=%s%s\n", ip4str(e.vpn_ip).c_str(),
+               addrstr(adv).c_str(), came ? "" : " (updated)");
+        if (came) p.link.hs_n = 0;
 
-        // ── Punch decision ────────────────────────────────────────────────────
-        // Start punching only if:
-        //   1. Comm mode is P2P
-        //   2. Peer is new OR was in FALLBACK with gave_up=false
-        //      (gave_up=true means user must press 'f')
-        if (comm != CommMode::P2P) return;
-
-        if (is_new) {
-            // Fresh peer — always start punching
-            p.st       = P2PSt::PUNCHING;
-            p.t_pstart = now_ms();
-            p.punch_n  = 0;
-            p.t_punch  = 0; // fire immediately on next tick
-            p.gave_up  = false;
+        if (comm != CommMode::P2P || p.direct()) return;
+        // Punch a peer that just appeared; restart after an address change
+        // unless the user has to ask for it ('f', gave_up).
+        if (came || (p.st == P2PSt::FALLBACK && !p.gave_up)) {
+            p.start_punch(now);
             printf("[P2P] Punching → vpn=%s  pub=%s\n",
-                   ip4str(r->vpn_ip).c_str(), addrstr(p.addr).c_str());
-        } else if (changed && p.st == P2PSt::FALLBACK && !p.gave_up) {
-            // Updated address while in fallback — restart punch
-            p.st       = P2PSt::PUNCHING;
-            p.t_pstart = now_ms();
-            p.punch_n  = 0;
-            p.t_punch  = 0;
-            printf("[P2P] Peer addr updated, restarting punch → vpn=%s\n",
-                   ip4str(r->vpn_ip).c_str());
+                   ip4str(p.vpn_ip).c_str(), addrstr(p.addr).c_str());
         }
-        // If DIRECT or PUNCHING already: leave state, address already updated
     }
 
-    void send_punch(PunchPkt& pk, const sockaddr_in& to) {
-        memcpy(pk.to_ip, &to.sin_addr.s_addr, 4);
-        pk.to_port = to.sin_port;
-        usend(udp_fd, &pk, sizeof(pk), to);
-    }
-
-    // A packet arrived straight from peer `nid` (not via the server).
-    void heard_direct(uint32_t nid, const sockaddr_in& from,
-                      const uint8_t* to_ip, uint16_t to_port) {
-        auto it = peers.find(nid);
-        if (it == peers.end()) return;
-        Peer& p = it->second;
+    // A packet arrived straight from peer `p` (not via the server), and it
+    // has already been authenticated.
+    void heard_direct(Peer& p, const sockaddr_in& from, const AddrBody* to) {
         if (!p.t_heard || now_ms() - p.t_heard > 5000)
             printf("[P2P] Hearing vpn=%s directly from %s\n",
                    ip4str(p.vpn_ip).c_str(), addrstr(from).c_str());
         p.t_heard = now_ms();
-        if (to_ip) {
+        if (to) {
             p.heard_to.sin_family = AF_INET;
-            memcpy(&p.heard_to.sin_addr.s_addr, to_ip, 4);
-            p.heard_to.sin_port = to_port;
+            memcpy(&p.heard_to.sin_addr.s_addr, to->ip, 4);
+            p.heard_to.sin_port = to->port;
         }
         // Symmetric NAT / multi-IP NAT: the real mapping is where it came
         // from, even if the IP differs from what the server told us.
-        if (p.addr.sin_addr.s_addr != from.sin_addr.s_addr ||
-            p.addr.sin_port != from.sin_port) {
-            if (!p.direct()) p.addr = from;
-        }
+        if (!p.direct() && !same_addr(p.addr, from)) p.addr = from;
     }
 
-    void on_reach(const ReachPkt* r) {
-        if (r->target != my_node) return;
-        auto it = peers.find(r->node_id);
-        if (it == peers.end()) return;
-        Peer& p = it->second;
-        bool was = p.t_reach && now_ms() - p.t_reach < 3000;
-        p.t_reach = now_ms();
+    void on_reach(Peer& p, const AddrBody& a) {
+        uint64_t now = now_ms();
+        bool was = p.t_reach && now - p.t_reach < 3000;
+        p.t_reach = now;
         p.reach_addr.sin_family = AF_INET;
-        memcpy(&p.reach_addr.sin_addr.s_addr, r->to_ip, 4);
-        p.reach_addr.sin_port = r->to_port;
+        memcpy(&p.reach_addr.sin_addr.s_addr, a.ip, 4);
+        p.reach_addr.sin_port = a.port;
         if (!p.reach_addr.sin_addr.s_addr) p.reach_addr = p.addr;
         if (!was && !p.direct())
             printf("[P2P] One-way direct → vpn=%s via %s (peer hears us;"
@@ -1696,155 +1904,197 @@ struct Client {
                    ip4str(p.vpn_ip).c_str(), addrstr(p.reach_addr).c_str());
     }
 
-    void on_punch(const sockaddr_in& from) {
-        // ── Reply with ACK ────────────────────────────────────────────────────
-        // IMPORTANT: use the actual NAT source address (from),
-        //            NOT the address stored in peer table.
-        // This is the key to making hole punch work with symmetric NAT:
-        // the address we received the punch FROM is the address we send
-        // data to, regardless of what the server told us.
-        PunchPkt ack{}; ack.type = MSG_PUNCH_ACK; ack.node_id = my_node;
-        usend(udp_fd, &ack, sizeof(ack), from);
+    // The peer echoed the random challenge from one of our recent punches, so
+    // this address really leads to it: the direct link is up.
+    void on_punch_ack(Peer& p, const sockaddr_in& from) {
+        bool was_direct = p.direct();
+        bool new_is_lan = p2p_is_private_ipv4(from.sin_addr.s_addr);
+        if (!was_direct) {
+            // First lock-in (or re-establishing after a real drop): both the
+            // public and private candidates get punched every tick, so
+            // whichever ACK wins this race becomes the address — and it tends
+            // to be the private one, since it's physically closer.
+            p.addr = from;
+        } else if (new_is_lan && !p2p_is_private_ipv4(p.addr.sin_addr.s_addr)) {
+            // Already DIRECT: don't let a duplicate ACK from a *different*
+            // source reroute us — re-locking forces the far NAT to re-map
+            // mid-stream, which drops packets. The one exception is this
+            // genuine one-time upgrade from a public to a private address.
+            p.addr = from;
+        }
+        p.st      = P2PSt::DIRECT;
+        p.t_p2prx = now_ms();
+        p.gave_up = false;
+        if (!was_direct)
+            printf("[P2P] OK DIRECT  vpn=%-16s  %s%s  (punch#%d)\n",
+                   ip4str(p.vpn_ip).c_str(), addrstr(p.addr).c_str(),
+                   new_is_lan ? " (LAN)" : "", p.punch_n);
+    }
 
-        printf("[P2P] PUNCH from %s → ACK sent\n", addrstr(from).c_str());
+    void on_ctl(const uint8_t* buf, size_t len, const sockaddr_in& from, uint32_t relayed_by) {
+        if (len < sec::CTL_HDR) return;
+        uint32_t src; memcpy(&src, buf+1, 4);
+        if (relayed_by && relayed_by != src) return;
+        auto it = peers.find(src);
+        if (it == peers.end()) return;
+        Peer& p = it->second;
+        uint8_t type, body[64]; uint64_t stamp; size_t n;
+        if (!sec::ctl_open(p.ctl, buf, len, type, stamp, body, n)) return;
+        if (!type || type >= C_TYPES || stamp <= p.ctl_stamp[type]) {
+            // One punch burst probes many ports at once and may be reordered
+            // on the way, so a punch only has to be recent, not the newest.
+            if (type != C_PUNCH || stamp + 500000 < p.ctl_stamp[type]) return;
+        } else {
+            p.ctl_stamp[type] = stamp;
+        }
+        bool direct = !relayed_by;
+        if (direct && comm != CommMode::P2P) return; // --relay-only means exactly that
 
-        // Update peer's stored address to real NAT address if we know this peer
-        for (auto& [nid, p] : peers) {
-            if (p.addr.sin_addr.s_addr == from.sin_addr.s_addr) {
-                if (p.addr.sin_port != from.sin_port) {
-                    printf("[P2P] NAT port update: %u → %u for vpn=%s\n",
-                           ntohs(p.addr.sin_port), ntohs(from.sin_port),
-                           ip4str(p.vpn_ip).c_str());
-                    p.addr = from;
-                }
-                break;
+        switch (type) {
+        case C_PUNCH:
+            if (direct && n == sizeof(PunchBody)) {
+                PunchBody b; memcpy(&b, body, sizeof(b));
+                // Answer to the address it really came from, not the one the
+                // server told us: that's what makes symmetric NAT work.
+                send_ctl(p, C_PUNCH_ACK, &b.challenge, 8, from);
+                heard_direct(p, from, &b.to);
             }
+            break;
+        case C_PUNCH_ACK:
+            if (direct && n == 8) {
+                uint64_t c; memcpy(&c, body, 8);
+                if (!c || (c != p.challenge && c != p.old_challenge)) return;
+                heard_direct(p, from, nullptr);
+                on_punch_ack(p, from);
+            }
+            break;
+        case C_KA:
+            if (direct) {
+                heard_direct(p, from, nullptr);
+                if (same_addr(p.addr, from)) p.t_p2prx = now_ms();
+            }
+            break;
+        case C_REACH:
+            if (!direct && comm == CommMode::P2P && n == sizeof(AddrBody)) {
+                AddrBody a; memcpy(&a, body, sizeof(a)); on_reach(p, a);
+            }
+            break;
+        case C_HSREQ:
+            if (p.initiator && now_ms() - p.link.t_hs >= 1000) start_hs(p.link, p.vpn_ip);
+            break;
         }
     }
 
-    void on_punch_ack(const sockaddr_in& from, uint32_t sender_nid) {
-        // ── P2P link established! ─────────────────────────────────────────────
-        // FIX3: match by node_id OR full IP:port (not IP-only — CGNAT bug)
-        uint64_t from_key = ((uint64_t)from.sin_addr.s_addr << 32)
-                          | (uint64_t)from.sin_port;
-        for (auto& [nid, p] : peers) {
-            uint64_t peer_key = ((uint64_t)p.addr.sin_addr.s_addr << 32)
-                              | (uint64_t)p.addr.sin_port;
-            if (nid == sender_nid || peer_key == from_key)
-            {
-                bool was_direct = p.direct();
-                bool new_is_lan = p2p_is_private_ipv4(from.sin_addr.s_addr);
-
-                if (!was_direct) {
-                    // First lock-in (or re-establishing after a real drop):
-                    // both the public and private candidates get punched
-                    // every tick, so whichever ACK wins this race becomes
-                    // the address — and it tends to be the private one,
-                    // since it's physically closer.
-                    p.addr = from;
-                } else {
-                    // Already DIRECT and apparently healthy: don't let a
-                    // stray/duplicate ACK from a *different* source address
-                    // reroute us, even a private one. Some NATs (phone
-                    // hotspots bridging a tether + Wi-Fi segment) can answer
-                    // from more than one private-looking address for the
-                    // same peer, and re-locking onto a "new" one forces the
-                    // far end to re-map its NAT state mid-stream — which is
-                    // exactly what drops/delays packets in flight during
-                    // the switch. The one exception: a genuine upgrade from
-                    // the public/hairpin address to a private one, taken
-                    // once, since that's a real win worth the one-time cost.
-                    bool cur_is_lan = p2p_is_private_ipv4(p.addr.sin_addr.s_addr);
-                    if (new_is_lan && !cur_is_lan) p.addr = from;
-                }
-
-                p.st      = P2PSt::DIRECT;
-                p.t_p2prx = now_ms();
-                p.gave_up = false;
-
-                if (!was_direct)
-                    printf("[P2P] OK DIRECT  vpn=%-16s  %s%s  (punch#%d)\n",
-                           ip4str(p.vpn_ip).c_str(),
-                           addrstr(p.addr).c_str(), new_is_lan ? " (LAN)" : "",
-                           p.punch_n);
-                return;
-            }
+    void on_session(uint8_t* buf, size_t len, const sockaddr_in& from, uint32_t relayed_by) {
+        if (len < sec::DATA_HDR + 1 + sec::TAG) return;
+        uint32_t idx = sec::get32(buf+1);
+        auto it = idx_owner.find(idx);
+        if (it == idx_owner.end()) return;
+        uint32_t who = it->second;
+        if (relayed_by && relayed_by != who) return; // also: no server frames inside a relay
+        Peer* p = nullptr; Link* l = &srv_link;
+        if (who) {
+            auto pit = peers.find(who);
+            if (pit == peers.end()) return;
+            p = &pit->second; l = &p->link;
         }
-        // ACK from unknown peer — log it
-        printf("[P2P] PUNCH_ACK from unknown %s\n", addrstr(from).c_str());
+        SessionPtr s;
+        for (const SessionPtr& c : {l->cur, l->next, l->prev})
+            if (c && c->local_idx == idx) { s = c; break; }
+        size_t n = 0; bool newest;
+        if (!s || !s->open(buf, len, n, newest) || !n) return;
+
+        if (s == l->next) { // the initiator proved it holds the new keys
+            bool first = !l->ready();
+            l->next = nullptr;
+            promote(*l, s);
+            if (who && first) printf("[Key] Secure link with vpn=%s ready\n", ip4str(who).c_str());
+        }
+        l->t_unans = 0;
+        uint8_t* pt = buf + sec::DATA_HDR;
+
+        if (p) {
+            if (!relayed_by && comm == CommMode::P2P && same_addr(p->addr, from))
+                p->t_p2prx = now_ms();
+            if (pt[0] == IN_DATA && inner_ok(pt+1, n-1, p->vpn_ip, my_vpn)) {
+                tun_write(pt+1, n-1); rx += n-1;
+                if (!l->t_keep) l->t_keep = now_ms() + T_KEEP;
+            }
+            return;
+        }
+
+        server_alive();
+        switch ((Inner)pt[0]) {
+        case IN_WELCOME:
+            if (n >= 1+sizeof(WelcomeMsg)) {
+                WelcomeMsg w; memcpy(&w, pt+1, sizeof(w)); on_welcome(w);
+            }
+            break;
+        case IN_PEERS:
+            for (size_t o = 1; o + sizeof(PeerEnt) <= n; o += sizeof(PeerEnt)) {
+                PeerEnt e; memcpy(&e, pt+o, sizeof(e)); on_peer_ent(e);
+            }
+            break;
+        case IN_RELAY:
+            if (n > 5) {
+                uint32_t src; memcpy(&src, pt+1, 4);
+                if (src) on_frame(pt+5, n-5, from, src);
+            }
+            break;
+        case IN_DATA:
+            if (srv_vpn && inner_ok(pt+1, n-1, srv_vpn, my_vpn)) {
+                tun_write(pt+1, n-1); rx += n-1;
+            }
+            break;
+        default: break;
+        }
     }
 
-    void on_udp(const uint8_t* buf, size_t len, const sockaddr_in& from) {
-        if (!len) return;
-
-        bool from_srv = (from.sin_addr.s_addr == srv.sin_addr.s_addr &&
-                         from.sin_port         == srv.sin_port);
-        if (from_srv) {
-            t_srv_rx = now_ms();
-            if (!port_ok) {
-                port_ok = true;
-                if (srv_ports.size() > 1)
-                    printf("[Client] Server reachable on UDP %u\n", ntohs(srv.sin_port));
-            }
+    // relayed_by: 0 = straight off the wire, else the client the server says
+    // it came from. Nothing takes effect before it is authenticated.
+    void on_frame(uint8_t* buf, size_t len, const sockaddr_in& from, uint32_t relayed_by) {
+        switch (buf[0]) {
+        case sec::F_DATA: on_session(buf, len, from, relayed_by); break;
+        case sec::F_CTL:  on_ctl(buf, len, from, relayed_by);     break;
+        case sec::F_INIT: on_init(buf, len, from, relayed_by);    break;
+        case sec::F_RESP: on_resp(buf, len, relayed_by);          break;
+        default: break; // includes every protocol v1 packet type
         }
+    }
+    void on_udp(uint8_t* buf, size_t len, const sockaddr_in& from) {
+        if (len) on_frame(buf, len, from, 0);
+    }
 
-        switch ((Msg)buf[0]) {
-        case MSG_PEER_INFO:
-            if (len >= sizeof(RegPkt)) on_peer_info((const RegPkt*)buf);
-            break;
-
-        case MSG_PUNCH:
-            // Could be from server (relayed) or directly from peer
-            if (!from_srv && len >= PUNCH_V1) {
-                const auto* pk = (const PunchPkt*)buf;
-                bool ext = len >= sizeof(PunchPkt);
-                heard_direct(pk->node_id, from, ext ? pk->to_ip : nullptr,
-                             ext ? pk->to_port : 0);
+    // ── Keep every link keyed ─────────────────────────────────────────────────
+    void tick_links() {
+        uint64_t now = now_ms();
+        auto due = [now](const Link& l) {
+            return now - l.t_hs >= (l.hs_n < 5 ? T_HS : T_HS_SLOW);
+        };
+        if (has_srv) {
+            expire_link(srv_link);
+            bool want = !srv_link.ready() || !t_srv_rx || now - t_srv_rx > T_SILENT ||
+                        srv_link.cur->age() > sec::REKEY_MS;
+            if (want && due(srv_link)) start_hs(srv_link, 0);
+        }
+        for (auto& [ip, p] : peers) {
+            Link& l = p.link;
+            expire_link(l);
+            if (l.t_keep && now >= l.t_keep) send_keep(p);
+            bool relay = has_srv && srv_link.ready() && p.online;
+            if (!relay && !(comm == CommMode::P2P && p.tx_direct(now))) continue;
+            // The responder waits a little longer, and only asks.
+            uint64_t slack = p.initiator ? 0 : 15000;
+            bool want = !l.ready() || l.cur->age() > sec::REKEY_MS + slack ||
+                        (l.t_unans && now - l.t_unans > T_SILENT);
+            if (!want || !due(l)) continue;
+            if (p.initiator) start_hs(l, ip);
+            else {
+                l.t_hs = now; l.hs_n++;
+                uint8_t b[sec::CTL_MAX];
+                size_t n = sec::ctl_seal(p.ctl, my_vpn, C_HSREQ, sec::fresh_stamp(), nullptr, 0, b);
+                if (n) send_peer(p, b, n);
             }
-            on_punch(from);
-            break;
-
-        case MSG_REACH:
-            if (len >= sizeof(ReachPkt)) on_reach((const ReachPkt*)buf);
-            break;
-
-        case MSG_PUNCH_ACK:
-            if (len >= PUNCH_V1) {
-                uint32_t sn = ((const PunchPkt*)buf)->node_id;
-                if (!from_srv) heard_direct(sn, from, nullptr, 0);
-                on_punch_ack(from, sn);
-            }
-            break;
-
-        case MSG_KEEPALIVE:
-            // FIX2: server ACKs REGISTER with MSG_KEEPALIVE → keep t_srv_rx alive
-            if (from_srv) t_srv_rx = now_ms();
-            else if (len >= sizeof(KaPkt) && ((const KaPkt*)buf)->node_id)
-                heard_direct(((const KaPkt*)buf)->node_id, from, nullptr, 0);
-            // FIX4: also update peer p2p recv time (full IP:port match, CGNAT safe)
-            { uint64_t fk = ((uint64_t)from.sin_addr.s_addr<<32)|(uint64_t)from.sin_port;
-              for (auto& [nid, p] : peers) {
-                uint64_t pk = ((uint64_t)p.addr.sin_addr.s_addr<<32)|(uint64_t)p.addr.sin_port;
-                if (pk == fk) { p.t_p2prx = now_ms(); break; }
-              }
-            }
-            break;
-
-        case MSG_DATA:
-        case MSG_DATA_ENC:
-            if (from_srv) t_srv_rx = now_ms(); // server alive when forwarding data
-            inject_tun(buf, len);
-            // FIX4: same full IP:port match
-            { uint64_t fk = ((uint64_t)from.sin_addr.s_addr<<32)|(uint64_t)from.sin_port;
-              for (auto& [nid, p] : peers) {
-                uint64_t pk = ((uint64_t)p.addr.sin_addr.s_addr<<32)|(uint64_t)p.addr.sin_port;
-                if (pk == fk) { p.t_p2prx = now_ms(); break; }
-              }
-            }
-            break;
-
-        default:
-            break;
         }
     }
 
@@ -1853,84 +2103,72 @@ struct Client {
         if (comm != CommMode::P2P) return;
         uint64_t now = now_ms();
 
-        for (auto& [nid, p] : peers) {
+        for (auto& [ip, p] : peers) {
 
             // ── One-way direct (Relink concept) ───────────────────────────────
             // We hear the peer directly but the link isn't two-way: tell it
             // through the server, so it sends to us directly while our
             // replies keep using the relay.
-            if (!p.direct() && p.t_heard && now - p.t_heard < 3000 &&
+            if (has_srv && !p.direct() && p.t_heard && now - p.t_heard < 3000 &&
                 now - p.t_rsent >= T_PUNCH) {
-                ReachPkt r{}; r.type = MSG_REACH; r.node_id = my_node;
-                r.target = nid;
-                memcpy(r.to_ip, &p.heard_to.sin_addr.s_addr, 4);
-                r.to_port = p.heard_to.sin_port;
-                usend(udp_fd, &r, sizeof(r), srv);
+                AddrBody a;
+                memcpy(a.ip, &p.heard_to.sin_addr.s_addr, 4);
+                a.port = p.heard_to.sin_port;
+                uint8_t b[sec::CTL_MAX];
+                size_t n = sec::ctl_seal(p.ctl, my_vpn, C_REACH, sec::fresh_stamp(), &a, sizeof(a), b);
+                if (n) send_relay(p, b, n);
                 p.t_rsent = now;
             }
             // Sending one-way: keep our NAT mapping and its "heard" fresh.
             if (!p.direct() && p.tx_direct(now) && now - p.t_ka >= T_KA) {
-                KaPkt ka{}; ka.type = MSG_KEEPALIVE; ka.node_id = my_node;
-                usend(udp_fd, &ka, sizeof(ka), p.reach_addr);
+                send_ctl(p, C_KA, nullptr, 0, p.reach_addr);
                 p.t_ka = now;
             }
 
             // ── PUNCHING ──────────────────────────────────────────────────────
             if (p.st == P2PSt::PUNCHING) {
-                uint64_t since_last = now - p.t_punch;
-                if (since_last >= T_PUNCH) {
-                    // Send PUNCH to peer's known address
-                    PunchPkt pk{}; pk.type = MSG_PUNCH; pk.node_id = my_node;
-                    send_punch(pk, p.addr);
+                if (now - p.t_punch >= T_PUNCH) {
+                    p.old_challenge = p.challenge;
+                    randombytes_buf(&p.challenge, 8);
+                    auto punch = [&](sockaddr_in to, int port) {
+                        if (port < 1 || port > 65535) return;
+                        to.sin_port = htons((uint16_t)port);
+                        PunchBody b; b.challenge = p.challenge;
+                        memcpy(b.to.ip, &to.sin_addr.s_addr, 4); b.to.port = to.sin_port;
+                        send_ctl(p, C_PUNCH, &b, sizeof(b), to);
+                    };
+                    int base = ntohs(p.addr.sin_port);
+                    punch(p.addr, base);
 
                     // Same-LAN candidate (hairpin-NAT fallback) — exact
                     // port, no prediction needed, it's not NAT'd.
-                    if (p.has_lan) send_punch(pk, p.lan_addr);
+                    if (p.has_lan) punch(p.lan_addr, ntohs(p.lan_addr.sin_port));
 
-                    // Symmetric NAT port prediction: try ±8 from known port
+                    // Symmetric NAT port prediction: try ±8 from known port.
                     // Sequential NATs allocate ports +1 each connection.
-                    // We send 16 extra probes — cheap since they're tiny UDP packets.
-                    for (int delta : {1,-1,2,-2,3,-3,4,-4,5,-5,6,-6,7,-7,8,-8}) {
-                        int port = (int)ntohs(p.addr.sin_port) + delta;
-                        if (port < 1 || port > 65535) continue;
-                        sockaddr_in adj = p.addr;
-                        adj.sin_port = htons((uint16_t)port);
-                        send_punch(pk, adj);
-                    }
+                    for (int d = 1; d <= 8; d++) { punch(p.addr, base+d); punch(p.addr, base-d); }
 
                     // Wide prediction using the PEER's own measured NAT
-                    // increment (see p2p_detect_nat_delta()): when the
-                    // peer's symmetric NAT steps its external port by a
-                    // fixed amount per new mapping (common on carrier/
-                    // CGNAT symmetric NATs, e.g. port 51001 → 15502 is
-                    // useless to guess by ±8 but IS a fixed step they
-                    // reported to us in their token), fan out further
-                    // guesses at multiples of that step either side of
-                    // the port we were told about. Still cheap: 40 tiny
-                    // UDP packets.
-                    if (p.nat_delta != 0) {
+                    // increment (see p2p_detect_nat_delta()): when the peer's
+                    // symmetric NAT steps its external port by a fixed amount
+                    // per new mapping, fan out further guesses at multiples
+                    // of that step. Still cheap: 40 tiny UDP packets.
+                    if (p.nat_delta > -65536 && p.nat_delta < 65536 && p.nat_delta != 0)
                         for (int k = 1; k <= 20; k++) {
-                            for (int sign : {1,-1}) {
-                                int port = (int)ntohs(p.addr.sin_port) + sign*k*p.nat_delta;
-                                if (port < 1 || port > 65535) continue;
-                                sockaddr_in adj = p.addr;
-                                adj.sin_port = htons((uint16_t)port);
-                                send_punch(pk, adj);
-                            }
+                            punch(p.addr, base + k*p.nat_delta);
+                            punch(p.addr, base - k*p.nat_delta);
                         }
-                    }
 
                     p.punch_n++;
                     p.t_punch = now;
 
-                    // Check timeout
                     uint64_t elapsed = now - p.t_pstart;
                     if (elapsed >= T_PMAX) {
                         printf("[P2P] WARN Punch timeout vpn=%-16s"
-                               " (%d attempts, %llus)"
-                               " → relay fallback. Press 'f' to retry.\n",
+                               " (%d attempts, %llus)%s\n",
                                ip4str(p.vpn_ip).c_str(), p.punch_n,
-                               (unsigned long long)(elapsed/1000));
+                               (unsigned long long)(elapsed/1000),
+                               has_srv ? " → relay fallback. Press 'f' to retry." : "");
                         p.st      = P2PSt::FALLBACK;
                         p.gave_up = true; // stop auto-retry
                     }
@@ -1941,29 +2179,24 @@ struct Client {
             else if (p.st == P2PSt::DIRECT) {
                 // Send keepalive to maintain NAT mapping
                 if (now - p.t_ka >= T_KA) {
-                    KaPkt ka{}; ka.type = MSG_KEEPALIVE; ka.node_id = my_node;
-                    usend(udp_fd, &ka, sizeof(ka), p.addr);
+                    send_ctl(p, C_KA, nullptr, 0, p.addr);
                     p.t_ka = now;
                 }
                 // Silence timeout → fallback
                 if (now - p.t_p2prx >= T_DROP) {
-                    printf("[P2P] vpn=%-16s keepalive timeout → relay fallback\n",
-                           ip4str(p.vpn_ip).c_str());
+                    printf("[P2P] vpn=%-16s keepalive timeout%s\n",
+                           ip4str(p.vpn_ip).c_str(), has_srv ? " → relay fallback" : "");
                     p.st      = P2PSt::FALLBACK;
                     p.gave_up = false; // allow background retry
                 }
             }
 
             // ── FALLBACK ──────────────────────────────────────────────────────
-            else if (p.st == P2PSt::FALLBACK && !p.gave_up) {
+            else if (p.st == P2PSt::FALLBACK && !p.gave_up && p.online) {
                 // Background retry every T_BGRETRY ms
                 if (now - p.t_pstart >= T_BGRETRY) {
-                    printf("[P2P] Background retry vpn=%s\n",
-                           ip4str(p.vpn_ip).c_str());
-                    p.st       = P2PSt::PUNCHING;
-                    p.t_pstart = now;
-                    p.t_punch  = 0;
-                    p.punch_n  = 0;
+                    printf("[P2P] Background retry vpn=%s\n", ip4str(p.vpn_ip).c_str());
+                    p.start_punch(now);
                 }
             }
         }
@@ -1972,9 +2205,8 @@ struct Client {
     void tick_timers() {
         uint64_t now = now_ms();
 
-        // REGISTER: fast until server responds, then slow heartbeat
-        uint64_t reg_interval = t_srv_rx ? T_REG_KA : T_REG;
-        if (now - t_reg >= reg_interval) do_register();
+        tick_links();
+        if (srv_link.ready() && now - t_reg >= T_REG_KA) do_register();
 
         // P2P per-peer state machine
         tick_p2p();
@@ -1988,11 +2220,15 @@ struct Client {
 
         // Warn if server never responded
         static uint64_t t_warn = 0;
-        if (!t_srv_rx && !t_warn && now - t_reg > 5000) {
+        if (!t_srv_rx && !t_warn && now - t_start > 6000) {
             t_warn = now;
-            printf("[Client] WARN No server response after 5s\n");
-            printf("          Check: is server running at %s?\n",
-                   addrstr(srv).c_str());
+            printf("[Client] WARN No answer from %s. A ReVPN server stays silent unless it\n"
+                   "         knows this device. Check that:\n"
+                   "          - the server is running there, and its UDP port is open\n"
+                   "          - --server-key is that server's public key\n"
+                   "          - this device is in the server's authorized_keys:\n"
+                   "              %s %s\n",
+                   addrstr(srv).c_str(), sec::b64(me.pub).c_str(), ip4str(my_vpn).c_str());
         }
 
         // Server dead notification
@@ -2023,10 +2259,9 @@ struct Client {
                     if (cur && lip && cur != lip) {
                         printf("[Net] IP changed — re-registering\n");
                         t_reg = 0; t_srv_rx = 0; // force immediate re-register
-                        // Reset all P2P peers (addresses will be re-announced)
-                        for (auto& [nid, peer] : peers) {
-                            peer.st = P2PSt::NONE; peer.gave_up = false;
-                        }
+                        // Old direct paths are gone; punch again right away
+                        if (comm == CommMode::P2P)
+                            for (auto& [ip, peer] : peers) peer.start_punch(now);
                     }
                     if (cur) lip = cur;
                     break;
@@ -2041,31 +2276,31 @@ struct Client {
             t_status = now;
             bool sv_ok = t_srv_rx && (now-t_srv_rx) < T_SRVDEAD;
             const char* sv_s = !t_srv_rx ? "WAIT" : sv_ok ? "OK" : "DEAD";
-            int dc = 0, punch = 0, fallback = 0;
-            for (auto& [nid, p] : peers) {
+            int dc = 0, punch = 0, fallback = 0, online = 0, keyed = 0;
+            for (auto& [ip, p] : peers) {
+                if (!p.online && !p.direct()) continue;
+                online++;
+                if (p.link.ready()) keyed++;
                 if (p.direct()) dc++;
                 else if (p.st == P2PSt::PUNCHING) punch++;
                 else if (p.st == P2PSt::FALLBACK) fallback++;
             }
-            printf("[Status] Server:%-5s  Peers:%zu"
-                   "  Direct:%d  Punching:%d  Relay:%d  Enc:%s\n",
-                   sv_s, peers.size(), dc, punch, fallback,
-                   enc_on ? "ON" : "OFF");
+            printf("[Status] Server:%-5s  Peers:%d"
+                   "  Direct:%d  Punching:%d  Relay:%d  Secured:%d/%d\n",
+                   sv_s, online, dc, punch, fallback, keyed, online);
         }
     }
 
     // ── User commands ─────────────────────────────────────────────────────────
     void force_punch_all() {
+        if (comm != CommMode::P2P) { printf("[P2P] Off (relay-only)\n"); return; }
         if (peers.empty()) { printf("[P2P] No peers known yet\n"); return; }
-        for (auto& [nid, p] : peers) {
+        for (auto& [ip, p] : peers) {
+            if (p.direct()) continue;
             printf("[P2P] Force punch → vpn=%s\n", ip4str(p.vpn_ip).c_str());
-            p.gave_up  = false;
-            p.st       = P2PSt::PUNCHING;
-            p.t_pstart = now_ms();
-            p.t_punch  = 0;
-            p.punch_n  = 0;
+            p.start_punch(now_ms());
         }
-        // Re-register so server sends fresh PEER_INFO (refreshed NAT addrs)
+        // Re-register so the server sends fresh peer addresses
         do_register();
     }
 
@@ -2076,19 +2311,22 @@ struct Client {
         printf("  Server  : %s  (%s)\n", addrstr(srv).c_str(),
                !t_srv_rx?"CONNECTING":sv_ok?"OK":"DEAD");
         printf("  Comm    : %s\n", comm==CommMode::P2P?"P2P":"RELAY");
-        printf("  Encrypt : %s\n", enc_on?"ON":"OFF");
+        printf("  Secure  : %s (ChaCha20-Poly1305, key age %llus)\n",
+               srv_link.ready()?"YES":"not connected",
+               srv_link.ready()?(unsigned long long)(srv_link.cur->age()/1000):0ull);
         printf("  TX/RX   : %llu / %llu bytes\n",
                (unsigned long long)tx, (unsigned long long)rx);
-        for (auto& [nid, p] : peers) {
+        for (auto& [ip, p] : peers) {
             const char* st_s =
                 p.st==P2PSt::DIRECT  ?"OK DIRECT"          :
                 p.st==P2PSt::PUNCHING?"... PUNCHING"        :
                 p.st==P2PSt::FALLBACK?
                     (p.gave_up?"WARN RELAY(gave-up,f=retry)"
                               :"WARN RELAY(bg-retry)")        : "—";
-            printf("  Peer vpn=%-16s  pub=%-24s  %s  punch#=%d\n",
+            printf("  Peer vpn=%-16s  pub=%-24s  %s  %s  punch#=%d\n",
                    ip4str(p.vpn_ip).c_str(), addrstr(p.addr).c_str(),
-                   st_s, p.punch_n);
+                   st_s, p.link.ready() ? "secured" : p.online ? "no key yet" : "offline",
+                   p.punch_n);
         }
         printf("\n");
     }
@@ -2100,12 +2338,10 @@ struct Client {
                comm==CommMode::P2P
                ? "P2P (direct when possible, relay fallback)"
                : "RELAY (always via server)");
-        printf("Keys: s=stats  e=encrypt  f=force-punch  q=quit\n\n");
+        printf("Keys: s=stats  f=force-punch  q=quit\n\n");
         start_stdin_thread();
 
-        do_register();
-        printf("[Client] REGISTER -> %s  (node=0x%08X)\n",
-               addrstr(srv).c_str(), my_node);
+        printf("[Client] Connecting to %s\n", addrstr(srv).c_str());
 
         static uint8_t tbuf[65536];
 
@@ -2132,9 +2368,9 @@ struct Client {
                 DWORD sz = 0;
                 uint8_t* p = g_wintun.ReceivePacket(wintun_session, &sz);
                 if (!p) break;
-                if (sz >= 20) {
-                    uint32_t dst; memcpy(&dst, p+16, 4);
-                    send_vpn(p, sz, dst);
+                if (sz <= MAX_TUN_PKT) {
+                    memcpy(tbuf+PKT_ROOM, p, sz);
+                    send_vpn(tbuf, sz);
                 }
                 g_wintun.ReleaseReceivePacket(wintun_session, p);
             }
@@ -2152,10 +2388,6 @@ struct Client {
             if (c) {
                 switch (c) {
                 case 's': case 'S': print_stats(); break;
-                case 'e': case 'E':
-                    enc_on = !enc_on;
-                    printf("[CMD] Encryption %s\n", enc_on ? "ON" : "OFF");
-                    break;
                 case 'f': case 'F': force_punch_all(); break;
                 case 'q': case 'Q': printf("[CMD] Quit\n"); g_quit = true; break;
                 default: break;
@@ -2179,14 +2411,11 @@ struct Client {
                comm==CommMode::P2P
                ? "P2P (direct when possible, relay fallback)"
                : "RELAY (always via server)");
-        printf("Keys: s=stats  e=encrypt  f=force-punch  q=quit\n\n");
+        printf("Keys: s=stats  f=force-punch  q=quit\n\n");
         fcntl(STDIN_FILENO, F_SETFL,
               fcntl(STDIN_FILENO, F_GETFL)|O_NONBLOCK);
 
-        // First REGISTER
-        do_register();
-        printf("[Client] REGISTER → %s  (node=0x%08X)\n",
-               addrstr(srv).c_str(), my_node);
+        printf("[Client] Connecting to %s\n", addrstr(srv).c_str());
 
         // Add stdin to epoll for non-blocking reads
         epoll_event ev{};
@@ -2232,11 +2461,10 @@ struct Client {
                 } else if (fd == tun_fd) {
                     // TUN → VPN: drain all pending packets (EPOLLET)
                     while (true) {
-                        ssize_t r = read(tun_fd, tbuf, sizeof(tbuf));
+                        ssize_t r = read(tun_fd, tbuf+PKT_ROOM,
+                                         sizeof(tbuf)-PKT_ROOM-2*sec::TAG);
                         if (r <= 0) break;
-                        if (r < 20) continue; // need IP header
-                        uint32_t dst; memcpy(&dst, tbuf+16, 4);
-                        send_vpn(tbuf, (size_t)r, dst);
+                        send_vpn(tbuf, (size_t)r);
                     }
 
                 } else if (fd == udp_fd) {
@@ -2258,10 +2486,6 @@ struct Client {
                     if (read(STDIN_FILENO, line, sizeof(line)-1) > 0) {
                         switch (line[0]) {
                         case 's':case 'S': print_stats(); break;
-                        case 'e':case 'E':
-                            enc_on = !enc_on;
-                            printf("[CMD] Encryption %s\n",enc_on?"ON":"OFF");
-                            break;
                         case 'f':case 'F': force_punch_all(); break;
                         case 'q':case 'Q':
                             printf("[CMD] Quit\n"); g_quit=true; break;
@@ -2283,26 +2507,26 @@ struct Client {
 // DECENTRALIZED MODE  (`--mode decentralized`)
 // A real VPN peer — TUN device, actual mesh traffic — established with NO
 // rendezvous/relay server at all. Reuses Client's TUN setup, wire format
-// (send_vpn/inject_tun) and P2P punch/keepalive/retry state machine
-// (tick_p2p/on_udp) unchanged; the only thing decentralized mode replaces
+// (send_vpn/on_udp) and P2P punch/keepalive/retry state machine
+// (tick_p2p/tick_links) unchanged; the only thing decentralized mode replaces
 // is *how the peer's address is learned* — a public STUN server (Google's)
-// plus a short copy-pasted token, instead of a server sending PEER_INFO.
+// plus a copy-pasted token, instead of a server sending a peer list.
 // Single UDP port carries everything: STUN query, punch, keepalive, and
 // the actual VPN data once direct — see the root README's Abstract.
 //
-// Token payload: "id,pub_ip,pub_port,vpn_ip,node_id[,lan_ip,lan_port[,nat_delta]]",
-// base64-encoded — the pieces Client::on_peer_info() would normally learn
-// from a server's PEER_INFO packet, learned here from the peer directly
-// instead. The optional lan_ip/lan_port let two peers behind the SAME
+// Token payload: "2,id,pub_ip,pub_port,vpn_ip,lan_ip,lan_port,nat_delta,pubkey",
+// base64-encoded — the pieces Client::on_peer_ent() would normally learn
+// from a server, learned here from the peer directly instead. A token holds
+// no secret, only a public key, so reading one doesn't let anybody in. What
+// matters is that nobody can SWAP it on the way: it is what tells the two
+// peers who to trust. lan_ip/lan_port let two peers behind the SAME
 // router (same pub_ip) connect without relying on NAT hairpinning, which
 // many consumer routers don't support — without it, both sides punch
 // forever (TX climbing, RX stuck at 0) because packets addressed to your
 // own public IP from inside the same LAN never make the round trip back
 // in. tick_p2p() punches both candidates; whichever answers first wins.
 // =============================================================================
-// Token codec: base64("id,ip,port,vpn_ip,node_id") — a compact,
-// copy-pasteable string a person hands their peer directly (chat, email,
-// voice), instead of a rendezvous server sending PEER_INFO.
+// Token codec — a copy-pasteable string a person hands their peer directly.
 static const char* P2P_B64_CHARS =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -2343,27 +2567,23 @@ std::string p2p_base64_decode(const std::string& in) {
 struct P2PPeerToken {
     std::string id;
     std::string ip;
-    uint16_t    port;
-    uint32_t    vpn_ip;   // network byte order, same as RegPkt::vpn_ip
-    uint32_t    node_id;
-    std::string lan_ip;   // optional — empty if peer couldn't determine one
+    uint16_t    port = 0;
+    uint32_t    vpn_ip = 0;    // network byte order
+    std::string lan_ip;        // may be empty if the peer couldn't determine one
     uint16_t    lan_port = 0;
-    int         nat_delta = 0; // sender's measured symmetric-NAT port
-                                // step, see p2p_detect_nat_delta() (0 =
-                                // none/unknown)
+    int         nat_delta = 0; // sender's measured symmetric-NAT port step,
+                                // see p2p_detect_nat_delta() (0 = unknown)
+    sec::Key    pub{};
 };
 
-std::string p2p_make_token(const std::string& id, const std::string& ip, uint16_t port,
-                            uint32_t vpn_ip, uint32_t node_id,
-                            const std::string& lan_ip, uint16_t lan_port,
-                            int nat_delta) {
-    std::string payload = id + "," + ip + "," + std::to_string(port) + "," +
-        std::to_string(vpn_ip) + "," + std::to_string(node_id) + "," +
-        lan_ip + "," + std::to_string(lan_port) + "," + std::to_string(nat_delta);
-    return p2p_base64_encode(payload);
+std::string p2p_make_token(const P2PPeerToken& t) {
+    return p2p_base64_encode("2," + t.id + "," + t.ip + "," + std::to_string(t.port) + "," +
+        ip4str(t.vpn_ip) + "," + t.lan_ip + "," + std::to_string(t.lan_port) + "," +
+        std::to_string(t.nat_delta) + "," + sec::b64(t.pub));
 }
 
-bool p2p_parse_token(const std::string& token, P2PPeerToken& out) {
+// Returns nullptr on success, otherwise what's wrong with the token.
+const char* p2p_parse_token(const std::string& token, P2PPeerToken& out) {
     std::string payload = p2p_base64_decode(token);
     std::vector<std::string> f;
     size_t start = 0;
@@ -2373,39 +2593,39 @@ bool p2p_parse_token(const std::string& token, P2PPeerToken& out) {
             start = i + 1;
         }
     }
-    if (f.size() != 5 && f.size() != 7 && f.size() != 8) return false;
+    if (f.size() == 5 || f.size() == 7 || f.size() == 8)
+        return "it comes from ReVPN 1.x, which is not secure and not compatible — "
+               "update that peer to 2.x";
+    if (f.size() != 9 || f[0] != "2") return "check it was copied in full";
+    in_addr a{};
     try {
-        out.id      = f[0];
-        out.ip      = f[1];
-        out.port    = static_cast<uint16_t>(std::stoi(f[2]));
-        out.vpn_ip  = static_cast<uint32_t>(std::stoul(f[3]));
-        out.node_id = static_cast<uint32_t>(std::stoul(f[4]));
-        if ((f.size() == 7 || f.size() == 8) && !f[5].empty() && !f[6].empty()) {
-            out.lan_ip   = f[5];
-            out.lan_port = static_cast<uint16_t>(std::stoi(f[6]));
-        }
-        if (f.size() == 8 && !f[7].empty())
-            out.nat_delta = std::stoi(f[7]);
-    } catch (...) {
-        return false;
-    }
-    return !out.ip.empty() && out.port != 0 && out.vpn_ip != 0;
+        out.id        = f[1];
+        out.ip        = f[2];
+        int port      = std::stoi(f[3]), lport = std::stoi(f[6]);
+        if (port < 1 || port > 65535 || lport < 0 || lport > 65535) return "bad port";
+        out.port      = (uint16_t)port;
+        if (inet_pton(AF_INET, f[4].c_str(), &a) != 1 || !a.s_addr) return "bad VPN IP";
+        out.vpn_ip    = a.s_addr;
+        out.lan_ip    = f[5];
+        out.lan_port  = (uint16_t)lport;
+        out.nat_delta = std::stoi(f[7]);
+    } catch (...) { return "check it was copied in full"; }
+    if (inet_pton(AF_INET, out.ip.c_str(), &a) != 1) return "bad address";
+    if (!sec::from_b64(f[8], out.pub)) return "its public key is damaged";
+    return nullptr;
 }
 
 // Entry point for `--mode decentralized`, called from main() below.
 // Returns a process exit code.
 int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str, int subnet, int mtu,
-                       uint16_t local_udp_port, bool enc, const std::vector<std::string>& peer_token_args,
+                       uint16_t local_udp_port, const sec::Identity& me, const std::vector<std::string>& peer_token_args,
                        const std::string& session_file) {
     Client cli;
     cli.my_vpn     = inet_addr(vpn_ip_str.c_str());
     cli.local_port = local_udp_port;
     cli.comm       = CommMode::P2P;
-    cli.enc_on     = enc;
-
-    uint32_t ip = cli.my_vpn;
-    cli.my_node = ip; cli.my_node ^= cli.my_node >> 16;
-    cli.my_node *= 0x45d9f3b; cli.my_node ^= cli.my_node >> 16;
+    cli.has_srv    = false;
+    cli.me         = me;
 
     try {
         cli.udp_fd = open_udp(local_udp_port, /*nonblock=*/true);
@@ -2437,11 +2657,14 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
         printf("[Decentralized] NAT allocates ports in steps of %d — sharing that "
                "with peers so they can punch wide if needed\n", nat_delta);
 
-    std::string my_token = p2p_make_token(self_id, pub_ip, pub_port, cli.my_vpn, cli.my_node,
-                                           lan_ip, local_udp_port, nat_delta);
+    P2PPeerToken mine;
+    mine.id = self_id; mine.ip = pub_ip; mine.port = pub_port; mine.vpn_ip = cli.my_vpn;
+    mine.lan_ip = lan_ip; mine.lan_port = local_udp_port; mine.nat_delta = nat_delta;
+    mine.pub = me.pub;
+    std::string my_token = p2p_make_token(mine);
     printf("\n============================================================\n"
            " Step 1 — send this token to EVERY peer you want to mesh with\n"
-           " (chat, email, voice):\n"
+           " (it isn't secret, but use a channel where nobody can alter it):\n"
            "============================================================\n\n"
            "  %s\n\n"
            "============================================================\n"
@@ -2469,11 +2692,7 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
 
     // Reconnecting after this process was killed/crashed/restarted: skip
     // re-pasting tokens if we have a --session file from the run that
-    // originally exchanged them. This is opt-in and off by default —
-    // tokens are bearer secrets for direct UDP access to this node, so
-    // unlike every other setting here they're deliberately never written
-    // anywhere unless you explicitly ask for this file (see the warning
-    // printed below, and the README's reconnection section).
+    // originally exchanged them. Opt-in, off by default.
     bool loaded_from_session = false;
     if (raw_tokens.empty() && !session_file.empty()) {
         std::ifstream in(session_file);
@@ -2507,16 +2726,21 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
         CLOSESOCK(cli.udp_fd); return 1;
     }
 
-    // Persist this run's tokens for the NEXT restart, if asked to. Tokens
-    // are bearer secrets (whoever holds one can punch/data straight to
-    // this node's VPN IP) — write the file readable only by the owner,
-    // same idea as an SSH private key.
+    // Persist this run's tokens for the NEXT restart, if asked to. They hold no
+    // secrets, but whoever can edit this file decides who this node trusts,
+    // so only the owner gets access.
     if (!session_file.empty() && !loaded_from_session) {
+#ifndef _WIN32
+        mode_t old_mask = umask(077);
         std::ofstream out(session_file, std::ios::trunc);
+        umask(old_mask);
+#else
+        std::ofstream out(session_file, std::ios::trunc);
+#endif
         if (out) {
             out << "# ReVPN decentralized session for --id " << self_id
-                << " — peer tokens, one per line. Treat like a private key:\n"
-                << "# anyone with a line here can punch straight to this node.\n"
+                << " — peer tokens, one per line.\n"
+                << "# Peers listed here are trusted: don't let anyone else edit this file.\n"
                 << "# Delete this file to force a fresh token exchange next run.\n";
             for (const auto& tok : raw_tokens) out << tok << "\n";
             out.close();
@@ -2532,22 +2756,28 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
         }
     }
 
-    std::vector<uint32_t> peer_node_ids;
+    std::vector<uint32_t> peer_ips;
     for (const auto& tok : raw_tokens) {
         P2PPeerToken peer;
-        if (!p2p_parse_token(tok, peer)) {
-            fprintf(stderr, "[Decentralized] That doesn't look like a valid token — "
-                    "check it was copied in full, then try again: %s\n", tok.c_str());
+        if (const char* why = p2p_parse_token(tok, peer)) {
+            fprintf(stderr, "[Decentralized] Can't use this token — %s: %s\n", why, tok.c_str());
+            CLOSESOCK(cli.udp_fd); return 1;
+        }
+        if (peer.pub == me.pub || peer.vpn_ip == cli.my_vpn) {
+            fprintf(stderr, "[Decentralized] Peer \"%s\" has the same key or VPN IP as this "
+                    "node — every node needs its own\n", peer.id.c_str());
             CLOSESOCK(cli.udp_fd); return 1;
         }
         printf("Got it — will punch through to %s now.\n", peer.id.c_str());
 
-        // Seed the peer directly — this is the one thing that would
-        // normally come from a server's PEER_INFO packet (see
-        // Client::on_peer_info()).
-        Peer p{};
-        p.vpn_ip = peer.vpn_ip;
-        p.node_id = peer.node_id;
+        // Seed the peer directly — this is the one thing that would normally
+        // come from the server's peer list (see Client::on_peer_ent()).
+        Peer& p = cli.peers[peer.vpn_ip];
+        if (p.vpn_ip || !cli.init_peer(p, peer.pub, peer.vpn_ip)) {
+            fprintf(stderr, "[Decentralized] Peer \"%s\": %s\n", peer.id.c_str(),
+                    p.vpn_ip ? "VPN IP given twice, or unusable key" : "unusable key");
+            CLOSESOCK(cli.udp_fd); return 1;
+        }
         p.addr.sin_family = AF_INET;
         p.addr.sin_port = htons(peer.port);
         inet_pton(AF_INET, peer.ip.c_str(), &p.addr.sin_addr);
@@ -2558,13 +2788,10 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
                 p.has_lan = true;
         }
         p.nat_delta = peer.nat_delta;
-        p.st = P2PSt::PUNCHING;
-        p.t_pstart = now_ms();
-        cli.peers[peer.node_id] = p;
-        cli.vpn_to_node[peer.vpn_ip] = peer.node_id;
-        peer_node_ids.push_back(peer.node_id);
+        p.start_punch(now_ms());
+        peer_ips.push_back(peer.vpn_ip);
     }
-    printf("\n[Decentralized] %zu peer(s) configured.\n\n", peer_node_ids.size());
+    printf("\n[Decentralized] %zu peer(s) configured.\n\n", peer_ips.size());
 
     try {
         cli.setup_tun(vpn_ip_str.c_str(), subnet, mtu);
@@ -2577,8 +2804,7 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
 #endif
 
     printf("[Decentralized] VPN IP  : %s/%d\n", vpn_ip_str.c_str(), subnet);
-    printf("[Decentralized] Node ID : 0x%08X\n", cli.my_node);
-    printf("[Decentralized] Encrypt : %s\n\n", enc ? "YES" : "NO");
+    printf("[Decentralized] Key     : %s\n\n", sec::b64(me.pub).c_str());
 
     uint64_t t_status = 0;
 
@@ -2586,16 +2812,12 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
     // peer that gave up after the initial punch timeout should keep
     // auto-retrying rather than wait for a manual force-punch. Called once
     // per loop iteration by both the Linux and Windows loops below.
-    auto retry_and_report = [&cli, &t_status, &peer_node_ids]() {
-        for (auto& [nid, peer_it] : cli.peers) {
+    auto retry_and_report = [&cli, &t_status, &peer_ips]() {
+        for (auto& [ip, peer_it] : cli.peers) {
             if (peer_it.st == P2PSt::FALLBACK && peer_it.gave_up) {
                 if (now_ms() - peer_it.t_pstart >= 10000) {
-                    printf("[Decentralized] Retrying punch to 0x%08X...\n", nid);
-                    peer_it.st = P2PSt::PUNCHING;
-                    peer_it.gave_up = false;
-                    peer_it.t_pstart = now_ms();
-                    peer_it.t_punch = 0;
-                    peer_it.punch_n = 0;
+                    printf("[Decentralized] Retrying punch to %s...\n", ip4str(ip).c_str());
+                    peer_it.start_punch(now_ms());
                 }
             }
         }
@@ -2604,15 +2826,15 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
         if (now - t_status >= 5000) {
             t_status = now;
             std::string line = "[Status] ";
-            for (uint32_t nid : peer_node_ids) {
-                auto it = cli.peers.find(nid);
+            for (uint32_t ip : peer_ips) {
+                auto it = cli.peers.find(ip);
                 const char* st = "?";
                 if (it != cli.peers.end()) {
-                    st = it->second.direct() ? "DIRECT"
+                    st = it->second.direct() ? (it->second.link.ready() ? "SECURE" : "DIRECT, no key yet")
                        : it->second.st == P2PSt::PUNCHING ? "PUNCHING" : "RETRYING";
                 }
-                char buf[48];
-                snprintf(buf, sizeof(buf), "0x%08X:%s  ", nid, st);
+                char buf[64];
+                snprintf(buf, sizeof(buf), "%s:%s  ", ip4str(ip).c_str(), st);
                 line += buf;
             }
             line += "TX:" + std::to_string(cli.tx) + "  RX:" + std::to_string(cli.rx);
@@ -2621,7 +2843,7 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
     };
 
 #ifdef _WIN32
-    static uint8_t ubuf[65536];
+    static uint8_t ubuf[65536], tbuf[65536];
 
     // Same event-driven wait as Client::run() — real Wintun/socket
     // events instead of a fixed poll ceiling on packet latency.
@@ -2638,9 +2860,9 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
             DWORD sz = 0;
             uint8_t* pkt = g_wintun.ReceivePacket(cli.wintun_session, &sz);
             if (!pkt) break;
-            if (sz >= 20) {
-                uint32_t dst; memcpy(&dst, pkt + 16, 4);
-                cli.send_vpn(pkt, sz, dst);
+            if (sz <= MAX_TUN_PKT) {
+                memcpy(tbuf + PKT_ROOM, pkt, sz);
+                cli.send_vpn(tbuf, sz);
             }
             g_wintun.ReleaseReceivePacket(cli.wintun_session, pkt);
         }
@@ -2654,6 +2876,7 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
         }
         WSAResetEvent(hUdpEvt);
 
+        cli.tick_links();
         cli.tick_p2p();
         retry_and_report();
     }
@@ -2683,11 +2906,10 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
                 (void)!read(cli.timer_fd, &fires, sizeof(fires));
             } else if (fd == cli.tun_fd) {
                 while (true) {
-                    ssize_t r = read(cli.tun_fd, tbuf, sizeof(tbuf));
+                    ssize_t r = read(cli.tun_fd, tbuf + PKT_ROOM,
+                                     sizeof(tbuf) - PKT_ROOM - 2*sec::TAG);
                     if (r <= 0) break;
-                    if (r < 20) continue; // need IP header
-                    uint32_t dst; memcpy(&dst, tbuf + 16, 4);
-                    cli.send_vpn(tbuf, (size_t)r, dst);
+                    cli.send_vpn(tbuf, (size_t)r);
                 }
             } else if (fd == cli.udp_fd) {
                 while (true) {
@@ -2699,6 +2921,7 @@ int run_decentralized(const std::string& self_id, const std::string& vpn_ip_str,
             }
         }
 
+        cli.tick_links();
         cli.tick_p2p();
         retry_and_report();
     }
@@ -2716,19 +2939,30 @@ static void usage(const char* p) {
     printf("ReVPN engine v" REVPN_VERSION "\n\n");
     printf("Usage:\n");
     printf("  # Server (pure bridge — no TUN, no VPN IP):\n");
-    printf("  sudo %s --mode server --bind 0.0.0.0:9000 [--workers 4]\n\n",p);
+    printf("  sudo %s --mode server --bind 0.0.0.0:9000 [--workers 4] \\\n"
+           "       --key-file server.key --authorized authorized_keys\n\n",p);
     printf("  # Client relay mode:\n");
     printf("  sudo %s --mode client --vpn-ip 10.13.0.2"
-           " --server IP:9000 --comm relay\n\n",p);
+           " --server IP:9000 --server-key KEY --comm relay\n\n",p);
     printf("  # Client P2P mode:\n");
     printf("  sudo %s --mode client --vpn-ip 10.13.0.3"
-           " --server IP:9000 --comm p2p\n\n",p);
+           " --server IP:9000 --server-key KEY --comm p2p\n\n",p);
     printf("  # Decentralized — real VPN peer, no server at all, just tokens\n");
     printf("  # you exchange by hand (chat, voice, ...). Repeat --peer-token\n");
     printf("  # (or comma-separate) for a mesh of 3+ peers — everyone needs\n");
     printf("  # everyone else's token, since there's no server to introduce them:\n");
     printf("  sudo %s --mode decentralized --id alice --vpn-ip 10.13.0.2\n"
            "    [--port 51001] [--peer-token <token> [--peer-token <token> ...]]\n\n",p);
+    printf("  # Print this machine's public key (creating the key file if needed):\n");
+    printf("  %s --mode pubkey [--key-file FILE]\n\n",p);
+    printf("Security:\n");
+    printf("  --key-file   file   This node's private key     (default revpn.key;\n");
+    printf("                      created on first use, never share it)\n");
+    printf("  --authorized file   (server) devices allowed to join, one per line:\n");
+    printf("                      <public key> <vpn ip> [name]  (default authorized_keys;\n");
+    printf("                      changes apply within seconds, no restart)\n");
+    printf("  --server-key key    (client) the server's public key   (required)\n");
+    printf("  All traffic is always encrypted and authenticated; there is no off switch.\n\n");
     printf("Options:\n");
     printf("  --bind     ip:port  Server bind addr        (default 0.0.0.0:9000)\n");
     printf("  --workers  n        Server worker threads   (default 4)\n");
@@ -2742,9 +2976,7 @@ static void usage(const char* p) {
     printf("                      server is silent (default: <port>,443; none = off)\n");
     printf("  --port     n        Client UDP port         (default 51820)\n");
     printf("  --subnet   n        VPN prefix length       (default 16)\n");
-    printf("  --node-id  hex      32-bit node ID          (default auto)\n");
-    printf("  --no-encrypt        Disable encryption\n");
-    printf("  --mtu      n        TUN MTU, up to 9216      (default 1380 - safe\n");
+    printf("  --mtu      n        TUN MTU, up to 9216      (default 1340 - safe\n");
     printf("                      over the internet; use 1500 for same-LAN peers,\n");
     printf("                      or up to 9000 for jumbo frames IF every hop on\n");
     printf("                      the real path — NICs, switches, this VPN's MTU\n");
@@ -2757,9 +2989,8 @@ static void usage(const char* p) {
     printf("                      the interactive paste prompt\n");
     printf("  --session    file   (decentralized) auto-reconnect on restart: saves\n");
     printf("                      this run's peer tokens here so a crash/restart\n");
-    printf("                      doesn't need them re-pasted. Opt-in and sensitive\n");
-    printf("                      (tokens are bearer secrets) — written chmod 600,\n");
-    printf("                      delete the file to force a fresh token exchange\n");
+    printf("                      doesn't need them re-pasted. Delete the file to\n");
+    printf("                      force a fresh token exchange\n");
     printf("  --config     file   Load settings from a flat YAML file (same format\n");
     printf("                      and keys as the ReVPN.sh wrapper's --config, minus\n");
     printf("                      the stress-test-only keys). Any flag also given on\n");
@@ -2779,8 +3010,8 @@ struct EngineConfig {
     std::string mode, vpn_ip, server_ip, comm_s, xdp_ifname, p2p_id;
     uint16_t bind_port, server_port, client_port;
     int subnet, mtu, n_workers;
-    uint32_t node_id; bool enc, xdp_force_copy;
-    std::string server_ports_s;
+    bool xdp_force_copy;
+    std::string server_ports_s, key_file, auth_file, server_key;
 };
 
 static std::string yaml_trim(const std::string& s) {
@@ -2825,9 +3056,17 @@ static void load_yaml_config(const std::string& path, EngineConfig& c) {
         }
         else if (key == "vpn_ip")     { c.vpn_ip = val; }
         else if (key == "subnet")     { if (!val.empty()) c.subnet = std::stoi(val); }
-        else if (key == "node_id")    { if (!val.empty()) c.node_id = (uint32_t)strtoul(val.c_str(), 0, 16); }
+        else if (key == "key_file")   { if (!val.empty()) c.key_file = val; }
+        else if (key == "authorized") { if (!val.empty()) c.auth_file = val; }
+        else if (key == "server_key") { c.server_key = val; }
         else if (key == "mtu")        { if (!val.empty()) c.mtu = std::stoi(val); }
-        else if (key == "encrypt")    { c.enc = (val != "false"); }
+        else if (key == "encrypt") {
+            if (val == "false") {
+                fprintf(stderr, "%s: \"encrypt: false\" is not supported any more — ReVPN 2.x "
+                        "always encrypts. Remove that line.\n", path.c_str());
+                exit(1);
+            }
+        }
         else if (key == "server_ports") { c.server_ports_s = val; }
         else if (key == "relay_only") { c.comm_s = (val == "true") ? "relay" : "p2p"; }
         else if (key == "id")         { c.p2p_id = val; }
@@ -2843,12 +3082,15 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 #endif
+    if (sodium_init() < 0) { fprintf(stderr, "libsodium failed to initialize\n"); return 1; }
+    setvbuf(stdout, nullptr, _IOLBF, BUFSIZ); // keep logs current when redirected
     if (argc < 2) { usage(argv[0]); return 1; }
 
     std::string mode, vpn_ip, server_ip, comm_s="relay", xdp_ifname;
     uint16_t bind_port=9000, server_port=9000, client_port=51820;
-    int subnet=16, mtu=1380, n_workers=4;
-    uint32_t node_id=0; bool enc=true, xdp_force_copy=false;
+    int subnet=16, mtu=DEFAULT_MTU, n_workers=4;
+    bool xdp_force_copy=false;
+    std::string key_file="revpn.key", auth_file="authorized_keys", server_key;
     std::string p2p_id;
     std::vector<std::string> peer_tokens;
     std::string server_ports_s; // --server-ports 9000,443 (client mode; "none" = no fallback)
@@ -2869,13 +3111,15 @@ int main(int argc, char* argv[]) {
     if (!cfg_path.empty()) {
         EngineConfig c{mode, vpn_ip, server_ip, comm_s, xdp_ifname, p2p_id,
                        bind_port, server_port, client_port,
-                       subnet, mtu, n_workers, node_id, enc, xdp_force_copy, server_ports_s};
+                       subnet, mtu, n_workers, xdp_force_copy, server_ports_s,
+                       key_file, auth_file, server_key};
         load_yaml_config(cfg_path, c);
         vpn_ip=c.vpn_ip; server_ip=c.server_ip; comm_s=c.comm_s; xdp_ifname=c.xdp_ifname;
         p2p_id=c.p2p_id;
         bind_port=c.bind_port; server_port=c.server_port; client_port=c.client_port;
-        subnet=c.subnet; mtu=c.mtu; n_workers=c.n_workers; node_id=c.node_id;
-        enc=c.enc; xdp_force_copy=c.xdp_force_copy;
+        subnet=c.subnet; mtu=c.mtu; n_workers=c.n_workers;
+        key_file=c.key_file; auth_file=c.auth_file; server_key=c.server_key;
+        xdp_force_copy=c.xdp_force_copy;
         server_ports_s=c.server_ports_s;
     }
 
@@ -2900,9 +3144,17 @@ int main(int argc, char* argv[]) {
         else if (a=="--workers"   &&i+1<argc) n_workers=atoi(argv[++i]);
         else if (a=="--xdp-iface" &&i+1<argc) xdp_ifname=argv[++i];
         else if (a=="--xdp-copy")             xdp_force_copy=true;
-        else if (a=="--node-id"   &&i+1<argc) node_id=(uint32_t)strtoul(argv[++i],0,16);
+        else if (a=="--key-file"  &&i+1<argc) key_file=argv[++i];
+        else if (a=="--authorized"&&i+1<argc) auth_file=argv[++i];
+        else if (a=="--server-key"&&i+1<argc) server_key=argv[++i];
+        else if (a=="--node-id"   &&i+1<argc) {
+            ++i; fprintf(stderr,"--node-id is ignored: nodes are identified by their key now\n");
+        }
         else if (a=="--mtu"     &&i+1<argc) mtu=atoi(argv[++i]);
-        else if (a=="--no-encrypt") enc=false;
+        else if (a=="--no-encrypt") {
+            fprintf(stderr,"--no-encrypt is not supported any more: ReVPN 2.x always encrypts\n");
+            return 1;
+        }
         else if (a=="--id"          &&i+1<argc) p2p_id=argv[++i];
         else if (a=="--peer-token"  &&i+1<argc) peer_tokens.push_back(argv[++i]);
         else if (a=="--session"     &&i+1<argc) session_file=argv[++i];
@@ -2921,19 +3173,39 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    sec::Identity me;
+    try {
+        bool created = false;
+        if (mode=="server"||mode=="client"||mode=="decentralized"||mode=="pubkey")
+            sec::load_or_create_identity(key_file, me, created);
+        if (created) fprintf(stderr, "Created a new private key: %s\n", key_file.c_str());
+    } catch (const std::exception& e) {
+        fprintf(stderr,"[FATAL] %s\n",e.what()); return 1;
+    }
+    if (mode == "pubkey") { printf("%s\n", sec::b64(me.pub).c_str()); return 0; }
+
+    if (!vpn_ip.empty()) {
+        in_addr a{};
+        if (inet_pton(AF_INET, vpn_ip.c_str(), &a) != 1 || !a.s_addr) {
+            fprintf(stderr, "--vpn-ip %s is not an IPv4 address\n", vpn_ip.c_str()); return 1;
+        }
+    }
+    if (subnet < 1 || subnet > 32) { fprintf(stderr, "--subnet must be 1-32\n"); return 1; }
+
     if (mode == "decentralized") {
         if (p2p_id.empty())  { fprintf(stderr,"decentralized mode needs --id\n\n"); usage(argv[0]); return 1; }
         if (vpn_ip.empty())  { fprintf(stderr,"decentralized mode needs --vpn-ip\n\n"); usage(argv[0]); return 1; }
+        if (p2p_id.find(',') != std::string::npos) { fprintf(stderr,"--id can't contain a comma\n"); return 1; }
         if (client_port == 51820) client_port = 51001; // pick a default distinct from client mode's own default
         signal(SIGINT,onsig); signal(SIGTERM,onsig);
 #ifndef _WIN32
         signal(SIGPIPE,SIG_IGN);
 #endif
-        return run_decentralized(p2p_id, vpn_ip, subnet, mtu, client_port, enc, peer_tokens, session_file);
+        return run_decentralized(p2p_id, vpn_ip, subnet, mtu, client_port, me, peer_tokens, session_file);
     }
 
     if (mode!="server"&&mode!="client") {
-        fprintf(stderr,"--mode must be server, client, or decentralized\n\n");
+        fprintf(stderr,"--mode must be server, client, decentralized, or pubkey\n\n");
         usage(argv[0]); return 1;
     }
     if (mode=="client"&&(vpn_ip.empty()||server_ip.empty())) {
@@ -2941,14 +3213,13 @@ int main(int argc, char* argv[]) {
         usage(argv[0]); return 1;
     }
 
-    if (!node_id) {
-        if (!vpn_ip.empty()) {
-            uint32_t ip=inet_addr(vpn_ip.c_str());
-            node_id=ip; node_id^=node_id>>16;
-            node_id*=0x45d9f3b; node_id^=node_id>>16;
-        } else {
-            node_id=(uint32_t)now_ms();
-        }
+    sec::Key srv_pub{};
+    if (mode=="client" && !sec::from_b64(server_key, srv_pub)) {
+        fprintf(stderr, server_key.empty()
+                ? "client needs --server-key <the server's public key>.\n"
+                  "Get it on the server with: ReVPN-engine --mode pubkey --key-file <its key file>\n"
+                : "--server-key is not a valid public key\n");
+        return 1;
     }
 
     printf("╔══════════════════════════════════════════╗\n");
@@ -2970,15 +3241,21 @@ int main(int argc, char* argv[]) {
             if (!vpn_ip.empty())
                 printf("  VPN IP  : %s/%d  (server reachable on the mesh)\n",
                        vpn_ip.c_str(), subnet);
-            printf("  Node ID : 0x%08X\n\n", node_id);
+            printf("  Key     : %s\n", sec::b64(me.pub).c_str());
+            printf("  Devices : %s\n\n", auth_file.c_str());
 
             Server srv;
+            srv.me             = me;
+            srv.auth_path      = auth_file;
             srv.bind_port      = bind_port;
             srv.n_workers      = n_workers;
             srv.xdp_ifname     = xdp_ifname;
             srv.xdp_force_copy = xdp_force_copy;
-            srv.self_encrypt   = enc;
             if (!vpn_ip.empty()) srv.setup_self_tun(vpn_ip.c_str(), subnet, mtu);
+            srv.reload_auth();
+            if (srv.by_key.empty())
+                printf("[Auth] No devices are authorized yet, so nobody can connect. Add lines to\n"
+                       "       %s:  <public key> <vpn ip> [name]\n", auth_file.c_str());
             srv.run();
 
         } else {
@@ -2989,15 +3266,14 @@ int main(int argc, char* argv[]) {
             printf("  Comm    : %s\n", cm==CommMode::P2P
                    ?"P2P":"RELAY");
             printf("  Port    : %u\n",   client_port);
-            printf("  Node ID : 0x%08X\n", node_id);
-            printf("  Encrypt : %s\n\n", enc?"YES":"NO");
+            printf("  Key     : %s\n\n", sec::b64(me.pub).c_str());
 
             Client cli;
             cli.my_vpn     = inet_addr(vpn_ip.c_str());
-            cli.my_node    = node_id;
+            cli.me         = me;
+            cli.srv_link.pub = srv_pub;
             cli.local_port = client_port;
             cli.comm       = cm;
-            cli.enc_on     = enc;
             cli.srv.sin_family      = AF_INET;
             cli.srv.sin_port        = htons(server_port);
             cli.srv.sin_addr.s_addr = inet_addr(server_ip.c_str());
@@ -3042,6 +3318,7 @@ int main(int argc, char* argv[]) {
             cli.setup_tun(vpn_ip.c_str(), subnet, mtu);
             cli.setup_epoll();
             cli.run();
+            if (cli.fatal) return 1;
         }
     } catch (const std::exception& e) {
         fprintf(stderr,"[FATAL] %s\n",e.what()); return 1;

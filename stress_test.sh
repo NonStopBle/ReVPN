@@ -3,8 +3,8 @@
 # stress_test.sh — load-tests the ReVPN relay server on this one machine.
 #
 # Spins up a throwaway ReVPN-engine server on loopback, then spawns N
-# synthetic clients (tools/stress_client.py) that REGISTER and flood
-# MSG_DATA packets at a fixed rate/size for a fixed duration — no root,
+# synthetic clients (tools/stress_client.py) that do the real encrypted
+# handshake and flood packets at a fixed rate/size for a fixed duration — no root,
 # no TUN device. Reports the server's own observed throughput.
 #
 # Usually launched via `ReVPN --stress ...` or `ReVPN` (TUI), not directly.
@@ -61,8 +61,15 @@ echo "  pkt size  : ${SIZE} bytes payload"
 echo "  server    : 127.0.0.1:${PORT}  (workers=4)"
 echo "=============================================================="
 
+vpn_ip_for() { local i=$1; echo "10.250.$(( (i/250)%250 )).$(( (i%250)+2 ))"; }
+
+python3 "$CLIENT_PY" --make-keys "$WORKDIR" --count "$CLIENTS" \
+    || { echo "ReVPN: needs python3-cryptography (sudo apt install python3-cryptography)" >&2; exit 1; }
+SERVER_KEY="$("$ENGINE_BIN" --mode pubkey --key-file "$WORKDIR/server.key" 2>/dev/null)"
+
 # ── 1. throwaway server on loopback ────────────────────────────────────────
 "$ENGINE_BIN" --mode server --bind "0.0.0.0:${PORT}" --workers 4 \
+    --key-file "$WORKDIR/server.key" --authorized "$WORKDIR/authorized_keys" \
     > "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 sleep 0.5
@@ -70,7 +77,6 @@ kill -0 "$SERVER_PID" 2>/dev/null || { echo "ReVPN: server failed to start, see 
 echo "server pid=$SERVER_PID  log=$SERVER_LOG"
 
 # ── 2. N synthetic clients, arranged in a ring (i talks to i+1) ───────────
-vpn_ip_for() { local i=$1; echo "10.250.$(( (i/250)%250 )).$(( (i%250)+2 ))"; }
 
 echo "spawning $CLIENTS synthetic clients ..."
 T_START=$(date +%s.%N)
@@ -78,9 +84,8 @@ for ((i = 0; i < CLIENTS; i++)); do
     dst=$(( (i + 1) % CLIENTS ))
     python3 "$CLIENT_PY" \
         --server "127.0.0.1:${PORT}" \
-        --vpn-ip "$(vpn_ip_for "$i")" \
+        --server-key "$SERVER_KEY" --key-file "$WORKDIR/client_$i.key" \
         --dst-vpn "$(vpn_ip_for "$dst")" \
-        --node-id "$(printf '%08x' $((i + 1)))" \
         --duration "$DURATION" --rate "$RATE" --size "$SIZE" \
         > "$WORKDIR/client_$i.out" 2>"$WORKDIR/client_$i.err" &
     CLIENT_PIDS+=($!)
@@ -111,7 +116,7 @@ FWD_BYTES="$(echo "$RX_LINE" | sed -n 's/.*fwd=\([0-9]*\) B.*/\1/p')"
 RX_BYTES="${RX_BYTES:-0}"
 FWD_BYTES="${FWD_BYTES:-0}"
 
-PKT_BYTES=$(( SIZE + 11 ))            # DataHdr is 11 bytes
+PKT_BYTES=$(( SIZE + 34 ))            # 13 header + 5 relay + 16 tag
 EXPECTED_PKTS=$(( CLIENTS * RATE * DURATION ))
 EXPECTED_BYTES=$(( EXPECTED_PKTS * PKT_BYTES ))
 RX_PPS=$(awk -v b="$RX_BYTES" -v p="$PKT_BYTES" -v t="$ELAPSED" 'BEGIN{ if(t>0) printf "%.0f", (b/p)/t; else print 0 }')

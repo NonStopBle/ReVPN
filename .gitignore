@@ -21,6 +21,15 @@ TestVPN.zip
 /config/generated-*.yaml
 /config/systemd/
 
+# This machine's private key and the devices allowed to join — never commit
+/config/identity.key
+/config/authorized_keys
+/config/*.token
+*.key
+
+# libsodium for build_windows.sh (see that script)
+/vendor/libsodium-win64/
+
 # draw.io editor artifacts (backup/temp files the desktop app and VS Code
 # extension create next to a .drawio file — never the diagram itself)
 *.drawio.bkp

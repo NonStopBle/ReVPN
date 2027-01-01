@@ -85,16 +85,25 @@ sides punched through on the first attempt.
 
 
 ```sh
+sudo apt install cmake g++ libsodium-dev
 cd ReVPN
-./build.sh                                        # build the engine once
+./build.sh                                   # build the engine once, on each machine
 
-sudo ./ReVPN.sh --server --port 9000                  # on the server machine
-sudo ./ReVPN.sh --client --connect <server-ip>:9000 --vpn-ip 10.13.0.2   # on each client
+./ReVPN.sh --show-key                        # on both machines: prints that machine's key
+./ReVPN.sh --add-client <client key> 10.13.0.2 laptop      # on the server, once per client
+
+sudo ./ReVPN.sh --server --port 9000                       # on the server machine
+sudo ./ReVPN.sh --client --connect <server-ip>:9000 \
+     --server-key <server key> --vpn-ip 10.13.0.2          # on each client
 ```
 
-Give every client a **different** `--vpn-ip` (`10.13.0.2`, `10.13.0.3`, ...).
+Every client has its own key and its own `--vpn-ip` (`10.13.0.2`,
+`10.13.0.3`, ...), and can only join after you add it on the server.
 That's a working mesh — ping, SSH, file shares, or game between any two
 clients using their `10.13.0.x` addresses, same as a LAN.
+
+**Upgrading from 1.x?** Version 2 is a new wire protocol. Update the server
+and all clients together; 1.x nodes are ignored. See [Security](#security).
 
 No flags handy? Run `./ReVPN.sh` with no arguments for a full-screen menu
 instead — pick Server or Client, fill in the same fields interactively,
@@ -118,6 +127,7 @@ and it remembers what you entered for next time.
 - [Step 9 — Test it before relying on it](#step-9--test-it-before-relying-on-it)
 - [What's in this folder](#whats-in-this-folder)
 - [Technical](#technical)
+  - [Security](#security)
   - [Architecture](#architecture)
   - [The TUI](#the-tui)
   - [Saved settings (presets) and `--config`](#saved-settings-presets-and---config)
@@ -143,9 +153,13 @@ and it remembers what you entered for next time.
 
 
 ```sh
+sudo apt install cmake g++ libsodium-dev
 cd ReVPN
 ./build.sh
 ```
+
+`./build.sh --static` makes one self-contained binary you can copy to other
+Linux machines of the same CPU type, without installing anything there.
 
 This builds `build/ReVPN-engine`, the program the `ReVPN.sh` command drives.
 
@@ -165,6 +179,17 @@ else connects through:
 sudo ./ReVPN.sh --server --port 9000
 ```
 
+It prints the server key that clients need. Let each client in once, with
+the key it shows for `./ReVPN.sh --show-key`:
+
+```sh
+./ReVPN.sh --add-client <client key> 10.13.0.2 laptop
+./ReVPN.sh --list-clients
+./ReVPN.sh --remove-client laptop        # cuts it off within seconds
+```
+
+These work while the server is running.
+
 Leave this running. It doesn't join the network itself by default — it
 just introduces the clients to each other and relays traffic if needed
 (see [Step 7](#step-7--server-as-peer-server-joins-the-mesh-too) if you
@@ -183,11 +208,11 @@ On every other computer you want on the network:
 <p align="center"><b>Figure 4:</b> A client joining that server — VPN IP, node ID, and comm mode confirmed.</p>
 
 ```sh
-sudo ./ReVPN.sh --client --connect <server-ip>:9000 --vpn-ip 10.13.0.2
+sudo ./ReVPN.sh --client --connect <server-ip>:9000 --server-key <server key> --vpn-ip 10.13.0.2
 ```
 
 Give each computer a **different** `--vpn-ip` — that's its address on
-the private network. The next computer would use `--vpn-ip 10.13.0.3`,
+the private network, and it must match what you gave `--add-client`. The next computer would use `--vpn-ip 10.13.0.3`,
 and so on.
 
 That's a working mesh: connect any two clients using their `10.13.0.x`
@@ -240,7 +265,6 @@ once you know the config you want to run for real. Run
 
 ## Step 5 — Common adjustments
 
-- `--encrypt false` — turn off encryption
 - `--relay-only` — never attempt a direct connection, always relay
   through the server (useful behind very strict firewalls)
 - `./ReVPN.sh --help` — every flag, with defaults
@@ -263,7 +287,7 @@ once you know the config you want to run for real. Run
 - **One-way direct (`--comm p2p`).** A symmetric or filtering NAT often
   lets packets through in only one direction. When a peer hears us
   directly but we can't hear it, it tells us through the server
-  (`MSG_REACH`). Then our traffic to that peer goes direct, and only its
+  (`C_REACH`). Then our traffic to that peer goes direct, and only its
   replies use the relay, instead of everything falling back to the relay.
   Punch packets now carry the address they were sent to, so the receiver
   can report which predicted port got through. Older engines ignore the
@@ -434,8 +458,9 @@ Each side prints a token and then waits for the other side's:
 Peer's token (blank to finish):
 ```
 
-Send Alice's token to Bob (and Bob's back to Alice) any way you like —
-chat, email, read it aloud. Once each side has pasted the other's
+Send Alice's token to Bob (and Bob's back to Alice) over any channel
+where nobody can alter it. A token contains a public key, not a secret:
+reading it lets nobody in, but swapping it would change who you trust. Once each side has pasted the other's
 token in, both hole-punch straight to each other and a real TUN
 device comes up on each side (`10.13.0.2` and `10.13.0.3` here) —
 `ping`, SSH, anything, same as `--client`/`--server`, just with no
@@ -492,7 +517,7 @@ heavy packet loss and wild jitter *through the tunnel* while a plain
 `ping` to the peer's real IP outside the tunnel is clean, that address
 flapping was almost certainly the cause.
 
-**MTU:** the TUN MTU defaults to 1380, chosen to survive typical internet
+**MTU:** the TUN MTU defaults to 1340, chosen to survive typical internet
 paths (PPPoE and other overhead-heavy links often can't do a full 1500
 end-to-end, and ReVPN doesn't fragment — an oversized packet just gets
 dropped). Pass `--mtu 1500` when you know the full path supports it, e.g.
@@ -518,7 +543,6 @@ supports it, stick to 1500 or lower.
                      for it. Repeat the flag (or comma-separate) for a
                      mesh of 3+ peers.
 --session <file>    Auto-reconnect on restart (opt-in) — see below.
---encrypt <true|false>  Encrypt tunnel traffic               (default: true)
 ```
 
 There's no relay to fall back on here, so decentralized mode's
@@ -567,12 +591,8 @@ underneath, forwarded straight to the engine.
   peer's address has genuinely changed (new network, ISP reassigned
   their IP) and the old saved token can no longer reach them.
 
-This is opt-in and off by default on purpose: a peer token is a bearer
-secret — anyone holding one can punch/send data straight to that node's
-VPN IP — so unlike every other decentralized setting, it is **never**
-written to disk unless you explicitly pass `--session`. Both `ReVPN.sh`
-and `ReVPN.bat`'s interactive menus ask about this explicitly (y/N,
-defaulting to off) rather than silently defaulting it on.
+The file holds no secrets, but it decides which peers this node trusts, so
+it is only accessible to its owner.
 
 ---
 
@@ -751,6 +771,44 @@ does, automatically, after the punch attempts above are exhausted.
 
 # Technical
 
+## Security
+
+Version 2 replaced the whole wire protocol. Version 1 had no real security:
+its "encryption" was a fixed XOR, and any packet from anyone was believed.
+
+| | How |
+|---|---|
+| Who can join | Each device has a Curve25519 key pair. The server admits only keys in `config/authorized_keys`, each tied to one VPN IP. |
+| Who you connect to | The client checks the server's key (`--server-key`), so nobody can pose as the server. |
+| Key exchange | `Noise_IK_25519_ChaChaPoly_SHA256`, as published by the Noise project. New keys every 2 minutes; recorded traffic stays safe if a private key leaks later. |
+| Traffic | ChaCha20-Poly1305 from libsodium, with replay protection. There is no plaintext mode. |
+| Client to client | Encrypted end to end. The server relays it but can't read or change it. |
+| Spoofing | A packet only leaves the tunnel if its source is the VPN IP of the key it came from, and its destination is this node. |
+| Scanning | The server never answers anyone it doesn't know. |
+
+**What it doesn't do:**
+
+- Clients learn each other's keys from the server. Someone who takes over
+  the server could introduce a fake device. (Decentralized mode has no such
+  third party.)
+- It doesn't limit what an authorized device can reach on another one.
+  Keep a firewall on the VPN interface if you don't trust all your devices.
+- Packet sizes, timing, and who talks to whom are visible to observers; VPN
+  IPs of clients that connect directly are too.
+- Handshakes are rate-limited per address, but a large flood can still
+  overload a server.
+- Each machine's clock must not jump backwards: handshakes older than the
+  last one are refused.
+- The design has not been reviewed by an outside expert. If you need an
+  audited VPN, use WireGuard.
+
+**Key files.** `config/identity.key` is the private key. Never copy, share or
+commit it; if it leaks, run `--remove-client` on the server, delete the file,
+and add the new key that is generated.
+
+**Tests.** `tests/run.sh` checks the crypto layer and attacks a real server
+with forged, replayed, mutated and unauthorized packets (no root needed).
+
 ## Architecture
 
 - **Server** (`--mode server` in the engine): a stateless UDP
@@ -770,19 +828,16 @@ does, automatically, after the punch attempts above are exhausted.
   3s drops back to `FALLBACK`; fallback retries punching again every
   30s unless you force it. Symmetric-NAT port prediction: probes
   ±1..8 around the known port on every punch.
-- **Wire protocol**: fixed-size packed structs — `RegPkt` (50B,
-  REGISTER/PEER_INFO), `PunchPkt`/`KaPkt` (5B), `DataHdr` (11B) +
-  payload. See `engine/meshvpn.cpp`'s top comment and
-  `python/ReVPN/protocol.py` for exact byte layouts. This is what
-  makes the C++ engine, the Python port, and the Windows builds all
-  interoperate — same bytes on the wire regardless of which one sent
-  them.
+- **Wire protocol** (v2): four frame types — handshake, handshake reply,
+  control (hole punching) and data. All are described at the top of
+  `engine/secure.hpp`; `tools/revpn_proto.py` is a small independent
+  implementation used by the tests.
 - Optional AF_XDP zero-copy RX path on Linux (`--xdp-iface`, needs a
   build with `./build.sh --xdp`); falls back to `recvmmsg` everywhere
   else.
-- Encryption is currently an XOR placeholder cipher (`--encrypt false`
-  to disable) — swap for real crypto via `-DMESHVPN_SODIUM` if you
-  need it.
+- Overhead per packet is 30 bytes, or 64 when relayed (one layer end to end,
+  one to the server), plus 28 for UDP/IP. The default MTU of 1340 leaves
+  room for that.
 
 ## The TUI
 
@@ -833,7 +888,7 @@ control and every run behaves identically, with no dependency on
 `config/generated-<mode>.yaml`, matching whatever settings actually
 ran (flags, preset, or an earlier `--config`, whichever won), and
 prints the exact `ReVPN-engine --mode ... --config ...` command to run
-it directly next time. Peer tokens are one-time secrets and are never
+it directly next time. Peer tokens are never
 written into it — pass `--peer-token` alongside `--config` for
 decentralized mode. Try a setup through the TUI or flags once, then
 hand the generated file straight to a systemd unit or container. See
@@ -853,8 +908,7 @@ system-wide automatically; you run those commands yourself.
 
 `--stress` starts a throwaway server plus N synthetic UDP "clients"
 (`tools/stress_client.py`, or the Python port's in-process equivalent)
-that speak just enough of the wire protocol to REGISTER and flood data
-packets, arranged in a ring (client *i* → client *i+1*) so the server
+that do the real handshake and flood encrypted packets, arranged in a ring (client *i* → client *i+1*) so the server
 does real per-packet routing-table lookups rather than a simple
 broadcast fan-out. It reports wall-clock time, the server's own
 observed rx/fwd byte counters (converted to pps/Mbps), and estimated
@@ -864,6 +918,10 @@ payload, single dev machine): ~294 Mbps, ~45k packets/sec, ~4.5% loss
 absolute number.
 
 ## Windows builds — what exists and what's verified
+
+> The results below are from 1.x. For 2.0 the C++ `.exe` server was run under
+> Wine only; its client was not tested. The Python `.exe` is still 1.x: not
+> secure, and not compatible.
 
 There are **two** separate Windows binaries:
 
@@ -930,7 +988,9 @@ hardware was available):**
   dependency installer (fetches `wintun.dll`).
 - `stress_test.sh` / `tools/stress_client.py` — the load-test harness.
 - `config/` — example `server.yaml` / `client.yaml` for `--config`.
-- `python/` — `ReVPN-py`: a pure-Python, wire-compatible port of this
+- `tests/` — security tests (`tests/run.sh`).
+- `python/` — `ReVPN-py`, **still on the insecure 1.x protocol and not
+  compatible with 2.x**: a pure-Python port of this
   same CLI/TUI/server/client (`pip install`-able, plus a standalone
   Windows `.exe` build). See `python/README.md`.
 - `docs/ReVPN-architecture.drawio` — technical architecture diagram
